@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::path::{drive_root, is_unc, is_within, normalize, split_parent};
 use crate::source::{AttributeSource, DIRECTORY, DriveKind, Entry, NOT_LOCAL, REPARSE_POINT};
@@ -65,6 +65,9 @@ const MAX_LINK_HOPS: u32 = 32;
 /// Child folders of one folder, from one listing: lowercase name to attributes.
 type Children = HashMap<String, u32>;
 
+/// One folder's listing, filled once; `None` inside when the folder couldn't be listed.
+type ChildrenCell = Arc<OnceLock<Option<Arc<Children>>>>;
+
 /// Folders whose child folders are cached. Like the folder-info cache, it is cleared when full.
 const CHILDREN_CACHE_CAP: usize = 4_096;
 
@@ -76,7 +79,7 @@ pub struct Classifier<'a> {
     /// Verdicts of link items, by lowercase link path.
     link_items: Mutex<HashMap<String, ItemVerdict>>,
     /// Child folders by lowercase folder path; `None` when the folder couldn't be listed.
-    children: Mutex<HashMap<String, Option<Arc<Children>>>>,
+    children: Mutex<HashMap<String, ChildrenCell>>,
     pub listings: AtomicU64,
     pub queries: AtomicU64,
     pub links: AtomicU64,
@@ -371,34 +374,33 @@ impl<'a> Classifier<'a> {
     }
 
     /// The child folders of `folder`, listed once and cached; a failed listing is cached as
-    /// `None`. Two threads may list the same folder at once: both get the same answer, so
-    /// that costs only the duplicate listing.
+    /// `None`. The cache holds a cell per folder: the first thread to need a folder fills its
+    /// cell while the others wait for it, so a folder is listed once however many threads ask,
+    /// and no lock is held during the listing.
     fn children_of(&self, folder: &str) -> Option<Arc<Children>> {
-        let key = folder.to_lowercase();
-        if let Some(cached) = self
-            .children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-        {
-            return cached.clone();
-        }
-        self.parent_listings.fetch_add(1, Ordering::Relaxed);
-        let children = self
-            .source
-            .list(folder)
-            .ok()
-            .map(|entries| Arc::new(child_folders(&entries)));
-        self.store_children(folder, children.clone());
-        children
+        let cell = self.children_cell(folder);
+        cell.get_or_init(|| {
+            self.parent_listings.fetch_add(1, Ordering::Relaxed);
+            self.source
+                .list(folder)
+                .ok()
+                .map(|entries| Arc::new(child_folders(&entries)))
+        })
+        .clone()
     }
 
     fn store_children(&self, folder: &str, children: Option<Arc<Children>>) {
+        // A cell already filled keeps its value; both come from a listing of the same folder.
+        let _ = self.children_cell(folder).set(children);
+    }
+
+    /// The cell for `folder`, created empty when absent. The cache is cleared when full.
+    fn children_cell(&self, folder: &str) -> ChildrenCell {
         let mut cache = self.children.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= CHILDREN_CACHE_CAP {
             cache.clear();
         }
-        cache.insert(folder.to_lowercase(), children);
+        Arc::clone(cache.entry(folder.to_lowercase()).or_default())
     }
 }
 
@@ -510,6 +512,29 @@ mod tests {
         let data_listings = source.listed().iter().filter(|p| *p == r"c:\data").count();
         assert_eq!(data_listings, 1, "{:?}", source.listed());
         assert_eq!(source.queried(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn concurrent_threads_list_a_parent_once() {
+        let mut source = FakeSource::default();
+        for n in 0..8 {
+            source.add(&format!(r"C:\data\d{n}\f.txt"), FILE);
+        }
+        let classifier = Classifier::new(&source, config(&[ROOT]));
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let classifier = &classifier;
+                scope.spawn(move || {
+                    let folder = format!(r"C:\data\d{n}");
+                    assert!(matches!(
+                        classifier.folder_verdict(&folder),
+                        FolderVerdict::Pass
+                    ));
+                });
+            }
+        });
+        let data_listings = source.listed().iter().filter(|p| *p == r"c:\data").count();
+        assert_eq!(data_listings, 1, "{:?}", source.listed());
     }
 
     #[test]

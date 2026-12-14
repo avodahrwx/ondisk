@@ -54,6 +54,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 | "--stats"
                 | "--exec"
                 | "--exec-batch"
+                | "--"
         );
         if inline.is_some() && takes_no_value {
             return Err(format!("{name} takes no value"));
@@ -214,6 +215,7 @@ mod tests {
         ] {
             assert!(parse_words(&[stray, "{}", ";"]).is_err(), "{stray}");
         }
+        assert!(parse_words(&["--=x", "fd"]).is_err());
         assert!(parse_words(&["-x", "a", ";", "-X", "b"]).is_err());
         assert!(parse_words(&["-v", "-x", "echo"]).is_err());
     }

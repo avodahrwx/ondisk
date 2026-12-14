@@ -2,7 +2,7 @@
 
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -277,7 +277,12 @@ fn spawn_error_message(program: &str, file: Option<&str>, error: &io::Error) -> 
 }
 
 fn run_command(program: &str, args: &[String], file: Option<&str>) -> bool {
-    match Command::new(program).args(args).status() {
+    // No stdin: ondisk reads its own input from it, and a command must never take part of it.
+    match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+    {
         Ok(status) => status.success(),
         Err(error) => {
             eprintln!("{}", spawn_error_message(program, file, &error));

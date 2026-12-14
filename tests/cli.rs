@@ -206,6 +206,40 @@ fn exec_runs_only_on_local_files() {
 }
 
 #[test]
+fn exec_commands_get_no_stdin() {
+    let (dir, cloud) = tree();
+    // ondisk's own stdin stays open. A command that inherited it would block in findstr
+    // until the input ends; with no stdin it reads end-of-file at once and goes on.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ondisk"))
+        .args(["--sync-root", cloud.to_str().unwrap()])
+        .args([
+            "-x", "cmd", "/c", "findstr", "zzz", "&", "echo", "ran", "{/}",
+        ])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start ondisk");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"cloud\\local.txt\n").unwrap();
+    stdin.flush().unwrap();
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(10));
+    drop(stdin);
+    let _ = child.wait();
+    assert_eq!(
+        line.expect("the command blocked on stdin").trim(),
+        "ran local.txt"
+    );
+}
+
+#[test]
 fn stats_go_to_stderr() {
     let (dir, cloud) = tree();
     let out = ondisk(

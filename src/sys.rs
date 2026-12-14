@@ -5,13 +5,16 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetDriveTypeW, GetFileAttributesW, GetFinalPathNameByHandleW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+    FindFirstFileExW, FindNextFileW, GetDriveTypeW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, OPEN_EXISTING, QueryDosDeviceW, WIN32_FIND_DATAW,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 
+use crate::reparse;
 use crate::source::{AttributeSource, DriveKind, Entry, REPARSE_POINT};
 
 /// `GetDriveTypeW` result for a network drive (defined in another windows-sys feature).
@@ -132,38 +135,52 @@ impl AttributeSource for Win32Source {
         }
     }
 
-    fn final_path(&self, path: &str) -> Option<String> {
-        let path = extended(path);
-        // Attribute-only access with backup semantics opens a folder without reading data;
-        // OPEN_NO_RECALL also tells cloud filter drivers not to recall anything on open.
-        // SAFETY: `path` is NUL-terminated; null security attributes and template are allowed.
+    fn link_target(&self, path: &str) -> Option<String> {
+        let wide_path = extended(path);
+        // OPEN_REPARSE_POINT opens the link itself, so nothing it points at (a network share
+        // included) is touched. Attribute-only access with backup semantics opens a folder
+        // without reading data; OPEN_NO_RECALL tells cloud filter drivers not to recall.
+        // SAFETY: `wide_path` is NUL-terminated; null security attributes and template are
+        // allowed.
         let handle = unsafe {
             CreateFileW(
-                path.as_ptr(),
+                wide_path.as_ptr(),
                 FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+                FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_REPARSE_POINT
+                    | FILE_FLAG_OPEN_NO_RECALL,
                 ptr::null_mut(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {
             return None;
         }
-        let mut buffer = vec![0u16; 32_768];
-        // SAFETY: `handle` is open; `buffer` holds 32,768 u16s, the length passed.
-        let written = unsafe {
-            GetFinalPathNameByHandleW(
+        let mut buffer = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
+        let mut returned = 0u32;
+        // SAFETY: `handle` is open; `buffer` holds MAXIMUM_REPARSE_DATA_BUFFER_SIZE bytes, the
+        // length passed; `returned` outlives the call; no input buffer and no OVERLAPPED.
+        let ok = unsafe {
+            DeviceIoControl(
                 handle,
-                buffer.as_mut_ptr(),
-                32_768,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                FSCTL_GET_REPARSE_POINT,
+                ptr::null(),
+                0,
+                buffer.as_mut_ptr().cast(),
+                MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+                &raw mut returned,
+                ptr::null_mut(),
             )
         };
         // SAFETY: closes the handle opened above, exactly once.
         unsafe { CloseHandle(handle) };
-        (written != 0 && (written as usize) < buffer.len()).then(|| from_wide(&buffer))
+        if ok == 0 {
+            return None;
+        }
+        buffer.truncate(returned as usize);
+        reparse::link_target(path, &buffer)
     }
 }
 
@@ -265,20 +282,45 @@ mod tests {
     }
 
     #[test]
-    fn resolves_a_junction() {
+    fn reads_link_targets_without_following() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let link = dir.path().join("link");
-        std::fs::create_dir(&target).unwrap();
-        junction(&link, &target);
-
-        let resolved = Win32Source.final_path(link.to_str().unwrap()).unwrap();
-        let expected = std::fs::canonicalize(&target).unwrap();
-        let expected = normalize(expected.to_str().unwrap(), r"C:\").unwrap();
+        let base = normalize(dir.path().to_str().unwrap(), r"C:\").unwrap();
+        std::fs::create_dir(dir.path().join("target")).unwrap();
+        junction(&dir.path().join("link"), &dir.path().join("target"));
         assert_eq!(
-            normalize(&resolved, r"C:\").unwrap().to_lowercase(),
-            expected.to_lowercase()
+            Win32Source.link_target(&format!(r"{base}\link")),
+            Some(format!(r"{base}\target"))
         );
+        // Not a link: no target.
+        assert_eq!(Win32Source.link_target(&format!(r"{base}\target")), None);
+        assert_eq!(Win32Source.link_target(&format!(r"{base}\nope")), None);
+        // Symbolic links, where Windows allows creating them: a relative file link, and a
+        // folder link to a share that doesn't exist (read, never contacted).
+        std::fs::write(dir.path().join("f.txt"), "x").unwrap();
+        let mklink = |args: &[&str]| {
+            Command::new("cmd")
+                .args(["/c", "mklink"])
+                .args(args)
+                .current_dir(dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let unc = r"\\ondisk-no-such-host.invalid\share\x";
+        if mklink(&["rel.txt", "f.txt"]) && mklink(&["/D", "unc", unc]) {
+            assert_eq!(
+                Win32Source.link_target(&format!(r"{base}\rel.txt")),
+                Some(format!(r"{base}\f.txt"))
+            );
+            assert_eq!(
+                Win32Source.link_target(&format!(r"{base}\unc")).as_deref(),
+                Some(unc)
+            );
+        } else {
+            println!("note: can't create symbolic links here; skipping those cases");
+        }
     }
 
     #[test]

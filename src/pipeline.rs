@@ -61,8 +61,11 @@ pub struct Counts {
     pub remote_skipped: u64,
 }
 
-/// One folder's verdict, filled once by a worker and read by the emitter.
-struct Slot(OnceLock<FolderVerdict>);
+/// One folder and its verdict, filled once by a worker and read by the emitter.
+struct Slot {
+    folder: String,
+    verdict: OnceLock<FolderVerdict>,
+}
 
 /// A drive root's own verdict (the item is the root itself), filled once by a worker.
 struct RootSlot(OnceLock<ItemVerdict>);
@@ -80,7 +83,7 @@ struct Item {
 }
 
 enum Job {
-    Folder(String, Arc<Slot>),
+    Folder(Arc<Slot>),
     Root(String, Arc<RootSlot>),
 }
 
@@ -118,7 +121,7 @@ pub fn run<R: BufRead + Send + 'static>(
         drop(stop_rx);
         // Detached: it may sit in a read on idle input, which must not delay an early exit.
         let reader = std::thread::spawn(move || read_items(input, &reader_job, &item_tx, &job_tx));
-        let emitted = emit(&item_rx, settings.invert, sink);
+        let emitted = emit(&item_rx, settings.invert, classifier, &panicked, sink);
         // Whether the emitter finished or failed, no worker is needed any more. On failure this
         // also makes the reader's next send fail so it ends.
         drop(stop_tx);
@@ -151,13 +154,14 @@ fn run_worker(
             recv(stop) -> _ => return,
         };
         match job {
-            Job::Folder(folder, slot) => {
-                let verdict = catch_unwind(AssertUnwindSafe(|| classifier.folder_verdict(&folder)))
-                    .unwrap_or_else(|_| {
-                        panicked.store(true, Ordering::SeqCst);
-                        FolderVerdict::Unreadable
-                    });
-                let _ = slot.0.set(verdict);
+            Job::Folder(slot) => {
+                let verdict =
+                    catch_unwind(AssertUnwindSafe(|| classifier.folder_verdict(&slot.folder)))
+                        .unwrap_or_else(|_| {
+                            panicked.store(true, Ordering::SeqCst);
+                            FolderVerdict::Unreadable
+                        });
+                let _ = slot.verdict.set(verdict);
             }
             Job::Root(root, slot) => {
                 let verdict = catch_unwind(AssertUnwindSafe(|| classifier.root_verdict(&root)))
@@ -243,9 +247,12 @@ fn pending_for(
         if slots.len() >= SLOT_CACHE_CAP {
             slots.clear();
         }
-        let slot = Arc::new(Slot(OnceLock::new()));
+        let slot = Arc::new(Slot {
+            folder: folder.to_string(),
+            verdict: OnceLock::new(),
+        });
         slots.insert(key, Arc::clone(&slot));
-        let _ = jobs.send(Job::Folder(folder.to_string(), Arc::clone(&slot)));
+        let _ = jobs.send(Job::Folder(Arc::clone(&slot)));
         slot
     };
     Pending::Folder(slot, name.to_lowercase())
@@ -260,7 +267,15 @@ fn wait_for<'s, T>(slot: &'s OnceLock<T>, sink: &mut dyn Sink) -> io::Result<&'s
     Ok(slot.wait())
 }
 
-fn emit(items: &Receiver<Item>, invert: bool, sink: &mut dyn Sink) -> io::Result<Counts> {
+/// Writes accepted items in input order. A link entry is resolved here, the first time an
+/// item names it (see `Classifier::item_verdict`); a panic there counts like one in a worker.
+fn emit(
+    items: &Receiver<Item>,
+    invert: bool,
+    classifier: &Classifier<'_>,
+    panicked: &AtomicBool,
+    sink: &mut dyn Sink,
+) -> io::Result<Counts> {
     let mut counts = Counts::default();
     loop {
         let item = match items.try_recv() {
@@ -277,7 +292,16 @@ fn emit(items: &Receiver<Item>, invert: bool, sink: &mut dyn Sink) -> io::Result
         };
         let verdict = match &item.pending {
             Pending::Ready(verdict) => *verdict,
-            Pending::Folder(slot, name) => wait_for(&slot.0, sink)?.item(name),
+            Pending::Folder(slot, name) => {
+                let folder = wait_for(&slot.verdict, sink)?;
+                catch_unwind(AssertUnwindSafe(|| {
+                    classifier.item_verdict(&slot.folder, folder, name)
+                }))
+                .unwrap_or_else(|_| {
+                    panicked.store(true, Ordering::SeqCst);
+                    ItemVerdict::Missing
+                })
+            }
             Pending::Root(slot) => *wait_for(&slot.0, sink)?,
         };
         counts.input += 1;
@@ -517,7 +541,7 @@ mod tests {
         fn drive_kind(&self, _root: &str) -> crate::source::DriveKind {
             crate::source::DriveKind::Local
         }
-        fn final_path(&self, _path: &str) -> Option<String> {
+        fn link_target(&self, _path: &str) -> Option<String> {
             None
         }
     }

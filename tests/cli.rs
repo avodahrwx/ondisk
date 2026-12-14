@@ -358,6 +358,30 @@ fn link_items_in_a_sync_root_are_judged_by_their_targets() {
 }
 
 #[test]
+fn link_item_to_a_network_share_is_never_followed() {
+    let (dir, cloud) = tree();
+    let share = Path::new(r"\\ondisk-no-such-host.invalid\share\x");
+    if !mklink(Some("/D"), &cloud.join("u"), share) {
+        println!("note: can't create a folder symbolic link here; skipping");
+        return;
+    }
+    let root = cloud.to_str().unwrap();
+    let started = std::time::Instant::now();
+    // Followed, the share can't be reached and the item would count as missing (dropped).
+    let keep = ondisk(&["--sync-root", root], b"cloud\\u\n", dir.path());
+    assert_eq!(lines(&keep), [r"cloud\u"]);
+    let skip = ondisk(
+        &["--stats", "--remote", "skip", "--sync-root", root],
+        b"cloud\\u\n",
+        dir.path(),
+    );
+    assert!(skip.stdout.is_empty());
+    let stats = String::from_utf8_lossy(&skip.stderr);
+    assert!(stats.contains("1 remote skipped"), "{stats}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
 fn failing_commands_give_exit_code_1() {
     let (dir, cloud) = tree();
     let root = cloud.to_str().unwrap();

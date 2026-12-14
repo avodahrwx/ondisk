@@ -7,6 +7,7 @@ mod exec;
 mod lister;
 mod path;
 mod pipeline;
+mod reparse;
 mod source;
 mod sys;
 

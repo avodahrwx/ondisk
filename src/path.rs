@@ -80,7 +80,7 @@ fn strip_device_prefix(path: &str) -> Option<&str> {
         .find_map(|prefix| path.strip_prefix(prefix))
 }
 
-fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+pub fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let head = text.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &text[prefix.len()..])
@@ -91,7 +91,8 @@ fn has_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn is_drive_absolute(path: &str) -> bool {
+/// `X:\...`.
+pub fn is_drive_absolute(path: &str) -> bool {
     has_drive_prefix(path) && path.as_bytes().get(2) == Some(&b'\\')
 }
 

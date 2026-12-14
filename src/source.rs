@@ -51,8 +51,10 @@ pub trait AttributeSource: Send + Sync {
     fn list(&self, folder: &str) -> io::Result<Vec<Entry>>;
     /// The kind of the drive whose root is `root` (e.g. `C:\`). Never called for UNC paths.
     fn drive_kind(&self, root: &str) -> DriveKind;
-    /// Where a link (junction, symlink) really leads. `None` if it can't be resolved.
-    fn final_path(&self, path: &str) -> Option<String>;
+    /// Where the link (junction, symbolic link) at `path` leads, one step, read from its
+    /// reparse data without following it, so a link to a network share never contacts the
+    /// server. `None` if `path` is not such a link or its data can't be read.
+    fn link_target(&self, path: &str) -> Option<String>;
 }
 
 #[cfg(test)]
@@ -78,6 +80,8 @@ pub mod fake {
         links: HashMap<String, String>,
         drives: HashMap<String, DriveKind>,
         listed: Mutex<Vec<String>>,
+        queried: Mutex<Vec<String>>,
+        resolved: Mutex<Vec<String>>,
     }
 
     impl FakeSource {
@@ -123,11 +127,23 @@ pub mod fake {
         pub fn listed(&self) -> Vec<String> {
             self.listed.lock().unwrap().clone()
         }
+
+        /// Paths whose attributes were read, lowercase, in call order.
+        pub fn queried(&self) -> Vec<String> {
+            self.queried.lock().unwrap().clone()
+        }
+
+        /// Paths whose link target was read, lowercase, in call order.
+        pub fn resolved(&self) -> Vec<String> {
+            self.resolved.lock().unwrap().clone()
+        }
     }
 
     impl AttributeSource for FakeSource {
         fn attributes(&self, path: &str) -> Option<u32> {
-            self.entries.get(&path.to_lowercase()).copied()
+            let key = path.to_lowercase();
+            self.queried.lock().unwrap().push(key.clone());
+            self.entries.get(&key).copied()
         }
 
         fn list(&self, folder: &str) -> io::Result<Vec<Entry>> {
@@ -157,8 +173,10 @@ pub mod fake {
                 .unwrap_or(DriveKind::Local)
         }
 
-        fn final_path(&self, path: &str) -> Option<String> {
-            self.links.get(&path.to_lowercase()).cloned()
+        fn link_target(&self, path: &str) -> Option<String> {
+            let key = path.to_lowercase();
+            self.resolved.lock().unwrap().push(key.clone());
+            self.links.get(&key).cloned()
         }
     }
 }

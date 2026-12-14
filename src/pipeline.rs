@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{
     Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, select, unbounded,
@@ -129,8 +129,12 @@ const SLOT_CACHE_CAP: usize = 256;
 const IN_FLIGHT: usize = 65_536;
 /// How long the emitter waits for more input before flushing what it has. Short enough that
 /// a viewer like fzf shows results at once; long enough that a fast input isn't flushed line
-/// by line.
+/// by line. With steady input, output is also flushed once `FLUSH_AT_MOST_EVERY` has passed
+/// since the last flush (see `emit`).
 const FLUSH_AFTER: Duration = Duration::from_millis(2);
+/// Output waiting this long is flushed even while input keeps coming, so a viewer never lags
+/// far behind a steady input.
+const FLUSH_AT_MOST_EVERY: Duration = Duration::from_millis(50);
 
 pub fn run<R: BufRead + Send + 'static>(
     input: R,
@@ -334,7 +338,16 @@ fn emit(
     sink: &mut dyn Sink,
 ) -> io::Result<Counts> {
     let mut counts = Counts::default();
+    let mut last_flush = Instant::now();
+    // True while accepted output has not been flushed yet.
+    let mut pending = false;
     loop {
+        // Steady input never pauses long enough to flush below; cap how long output waits.
+        if pending && last_flush.elapsed() >= FLUSH_AT_MOST_EVERY {
+            sink.flush()?;
+            pending = false;
+            last_flush = Instant::now();
+        }
         let item = match items.try_recv() {
             Ok(item) => item,
             Err(TryRecvError::Empty) => match items.recv_timeout(FLUSH_AFTER) {
@@ -342,6 +355,8 @@ fn emit(
                 Err(RecvTimeoutError::Timeout) => {
                     // The input has paused: show what we have before blocking.
                     sink.flush()?;
+                    pending = false;
+                    last_flush = Instant::now();
                     match items.recv() {
                         Ok(item) => item,
                         Err(_) => break,
@@ -389,6 +404,7 @@ fn emit(
         };
         if verdict == wanted {
             sink.accept(&item.raw)?;
+            pending = true;
         }
     }
     sink.flush()?;
@@ -704,6 +720,65 @@ mod tests {
                 assert!(
                     since_last < std::time::Duration::from_millis(500),
                     "{since_last:?}"
+                );
+                break;
+            }
+        }
+    }
+
+    /// Yields one path line every millisecond, `lines` in all, then blocks forever like idle stdin.
+    struct SteadyLines {
+        sent: usize,
+        lines: usize,
+        pending: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl io::Read for SteadyLines {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pending.position() >= self.pending.get_ref().len() as u64 {
+                if self.sent == self.lines {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(3600));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let line = format!("C:\\work\\f{}.txt\n", self.sent);
+                self.sent += 1;
+                self.pending = std::io::Cursor::new(line.into_bytes());
+            }
+            self.pending.read(buf)
+        }
+    }
+
+    #[test]
+    fn steady_input_is_flushed_within_the_cap() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The run never ends (the input idles forever); the thread is left behind.
+        std::thread::spawn(move || {
+            let source = FakeSource::default();
+            let classifier = Classifier::new(&source, config(r"C:\cloud"));
+            let steady = SteadyLines {
+                sent: 0,
+                lines: 200,
+                pending: std::io::Cursor::new(Vec::new()),
+            };
+            let input = io::BufReader::new(steady);
+            let mut sink = FlushProbe {
+                accepted: 0,
+                last: std::time::Instant::now(),
+                flushes: tx,
+            };
+            let _ = run(input, &settings(), &classifier, &mut sink);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (accepted, _) = rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("no flush with some but not all of the input accepted within 5 s");
+            if accepted > 0 {
+                assert!(
+                    accepted < 200,
+                    "first flush came only after {accepted} of 200 lines"
                 );
                 break;
             }

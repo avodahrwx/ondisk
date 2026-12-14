@@ -1,0 +1,38 @@
+[package]
+name = "ondisk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "Filter path lists to files whose data is on the local disk, so tools never trigger cloud placeholder downloads"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/avodahrwx/ondisk"
+readme = "README.md"
+keywords = ["onedrive", "cloud-files", "placeholder", "fd", "filter"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[target.'cfg(windows)'.dev-dependencies]
+cloud-filter = "0.1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

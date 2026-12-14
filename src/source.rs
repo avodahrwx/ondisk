@@ -104,7 +104,10 @@ pub mod fake {
         }
 
         fn drive_kind(&self, root: &str) -> DriveKind {
-            self.drives.get(&root.to_lowercase()).cloned().unwrap_or(DriveKind::Local)
+            self.drives
+                .get(&root.to_lowercase())
+                .cloned()
+                .unwrap_or(DriveKind::Local)
         }
 
         fn final_path(&self, path: &str) -> Option<String> {

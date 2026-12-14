@@ -40,7 +40,11 @@ pub fn split_parent(full: &str) -> Option<(&str, &str)> {
         return None;
     }
     let cut = full.rfind('\\')?;
-    let parent = if cut < root { &full[..root] } else { &full[..cut] };
+    let parent = if cut < root {
+        &full[..root]
+    } else {
+        &full[..cut]
+    };
     Some((parent, &full[cut + 1..]))
 }
 

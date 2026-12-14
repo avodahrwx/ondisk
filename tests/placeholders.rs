@@ -1,0 +1,126 @@
+//! Real Cloud Files placeholders. Registers a temporary sync root, so it is opt-in:
+//! `cargo test --test placeholders -- --ignored`
+
+use std::io::Write;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use cloud_filter::metadata::Metadata;
+use cloud_filter::placeholder::{Placeholder, UpdateOptions};
+use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
+use cloud_filter::root::{
+    HydrationPolicy, HydrationType, PopulationType, SecurityId, SyncRootId, SyncRootIdBuilder,
+    SyncRootInfo,
+};
+
+const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+struct Root {
+    path: PathBuf,
+    id: SyncRootId,
+}
+
+impl Root {
+    fn register() -> Self {
+        let name = format!("ondisk-test-{}", std::process::id());
+        // WinRT refuses sync roots under AppData\Temp; the cargo target folder works.
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&name);
+        let _ = std::fs::remove_dir_all(&path);
+        // The plain folder exists before registration: creating it afterwards fails (no provider).
+        std::fs::create_dir_all(path.join("plain")).unwrap();
+        let id = SyncRootIdBuilder::new(name)
+            .user_security_id(SecurityId::current_user().expect("current user"))
+            .build();
+        let info = SyncRootInfo::default()
+            .with_display_name("ondisk test")
+            .with_icon("%SystemRoot%\\system32\\charmap.exe,0")
+            .with_version("1.0.0")
+            .with_hydration_type(HydrationType::Full)
+            .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
+            .with_population_type(PopulationType::Full)
+            .with_path(&path)
+            .expect("sync root path");
+        id.register(info).expect("register sync root");
+        // No provider ever populates the root, so do what a provider does: mark it populated.
+        let mut placeholder: Placeholder = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)
+            .expect("open sync root")
+            .into();
+        placeholder
+            .update(
+                UpdateOptions::default().has_no_children().mark_in_sync(),
+                None,
+            )
+            .expect("mark sync root populated");
+        Self { path, id }
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = self.id.unregister();
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn ondisk(args: &[&str], stdin: &[u8], cwd: &std::path::Path) -> Vec<String> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ondisk"))
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+#[ignore = "registers a temporary sync root; run with --ignored"]
+fn skips_dehydrated_placeholders_and_unpopulated_folders() {
+    let root = Root::register();
+    assert_eq!(
+        std::fs::metadata(&root.path).unwrap().file_attributes() & RECALL_ON_DATA_ACCESS,
+        0,
+        "fixture precondition: the sync root must be marked populated, as a provider does"
+    );
+    // A plain (non-placeholder) folder, so listing it never asks a provider for entries.
+    let folder = root.path.join("plain");
+    PlaceholderCreateInfo::new("cloud.txt")
+        .metadata(Metadata::file().size(8192))
+        .blob(b"cloud.txt".to_vec())
+        .mark_in_sync()
+        .create(&folder)
+        .expect("file placeholder");
+    PlaceholderCreateInfo::new("unpopulated")
+        .metadata(Metadata::directory())
+        .blob(b"unpopulated".to_vec())
+        .mark_in_sync()
+        .create(&folder)
+        .expect("folder placeholder");
+    std::fs::write(folder.join("local.txt"), "x").unwrap();
+    let sync_root = root.path.to_str().unwrap();
+    let input = b"cloud.txt\nunpopulated\nlocal.txt\n";
+    assert_eq!(
+        ondisk(&["--sync-root", sync_root], input, &folder),
+        ["local.txt"]
+    );
+    assert_eq!(
+        ondisk(&["-v", "--sync-root", sync_root], input, &folder),
+        ["cloud.txt", "unpopulated"]
+    );
+
+    let attrs = std::fs::symlink_metadata(folder.join("cloud.txt"))
+        .unwrap()
+        .file_attributes();
+    assert_ne!(attrs & RECALL_ON_DATA_ACCESS, 0, "cloud.txt was hydrated");
+}

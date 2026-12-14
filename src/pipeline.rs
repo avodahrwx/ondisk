@@ -400,6 +400,18 @@ mod tests {
     }
 
     #[test]
+    fn device_and_volume_paths_fail_closed() {
+        let mut source = FakeSource::default();
+        source.add(r"C:\cloud\a.txt", FILE | OFFLINE);
+        let input = b"\\\\?\\Volume{0000}\\cloud\\a.txt\n\\\\.\\C:\\cloud\\a.txt\n";
+        let (out, counts) = run_with(&source, &[r"C:\cloud"], input, b'\n', false);
+        assert_eq!(out, Vec::<String>::new());
+        assert_eq!((counts.missing, counts.not_on_disk), (1, 1));
+        let (out, _) = run_with(&source, &[r"C:\cloud"], input, b'\n', true);
+        assert_eq!(out, [r"\\.\C:\cloud\a.txt"]);
+    }
+
+    #[test]
     fn nul_separated_input() {
         let mut source = FakeSource::default();
         source

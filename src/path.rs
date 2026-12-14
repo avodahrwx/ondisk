@@ -2,17 +2,26 @@
 
 /// Normalizes `raw` to an absolute path with `\` separators, no `.` or `..`
 /// components and no trailing separator except on a root (`C:\`,
-/// `\\server\share\`). `cwd` must already be normalized. `None` for empty input.
+/// `\\server\share\`). `cwd` must already be normalized.
+///
+/// `None` for empty input, and for a device or volume path (`\\?\Volume{GUID}\...`,
+/// `\\.\pipe\...`, `\\?\GLOBALROOT\...`): such a path can't be matched against the sync
+/// roots, so it could reach one unchecked. Callers treat `None` as missing, which fails
+/// closed: the item is dropped, and `-v` doesn't print it either.
 pub fn normalize(raw: &str, cwd: &str) -> Option<String> {
     let raw = raw.trim_end_matches(['\r', '\n']);
     if raw.is_empty() {
         return None;
     }
     let mut path = raw.replace('/', "\\");
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        path = format!(r"\\{rest}");
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        path = rest.to_string();
+    if let Some(rest) = strip_device_prefix(&path) {
+        path = if let Some(unc) = strip_prefix_ignore_case(rest, r"UNC\") {
+            format!(r"\\{unc}")
+        } else if is_drive_absolute(rest) {
+            rest.to_string()
+        } else {
+            return None;
+        };
     }
     let absolute = if path.starts_with(r"\\") || is_drive_absolute(&path) {
         path
@@ -61,6 +70,20 @@ pub fn is_unc(full: &str) -> bool {
 pub fn is_within(key: &str, root: &str) -> bool {
     key.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || root.ends_with('\\') || rest.starts_with('\\'))
+}
+
+/// The rest of `path` after a Win32 device prefix: `\\?\`, `\\.\` or the NT `\??\`.
+/// All three reach the same files as the plain path.
+fn strip_device_prefix(path: &str) -> Option<&str> {
+    [r"\\?\", r"\\.\", r"\??\"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 fn has_drive_prefix(path: &str) -> bool {
@@ -132,6 +155,22 @@ mod tests {
         assert_eq!(n("C:/").as_deref(), Some(r"C:\"));
         assert_eq!(n(r"..\..\..").as_deref(), Some(r"C:\"));
         assert_eq!(n(""), None);
+    }
+
+    #[test]
+    fn device_prefixes_are_aliases_or_fail_closed() {
+        let n = |raw: &str| normalize(raw, CWD);
+        assert_eq!(n(r"\\.\C:\a").as_deref(), Some(r"C:\a"));
+        assert_eq!(n(r"\\?\c:\a").as_deref(), Some(r"c:\a"));
+        assert_eq!(n(r"\??\C:\a").as_deref(), Some(r"C:\a"));
+        assert_eq!(n(r"\\?\unc\srv\share\f").as_deref(), Some(r"\\srv\share\f"));
+        assert_eq!(n(r"\\.\UNC\srv\share\f").as_deref(), Some(r"\\srv\share\f"));
+        assert_eq!(n("//./C:/a").as_deref(), Some(r"C:\a"));
+        // Device and volume paths can't be matched against sync roots: fail closed.
+        assert_eq!(n(r"\\?\Volume{0000}\x"), None);
+        assert_eq!(n(r"\\.\pipe\x"), None);
+        assert_eq!(n(r"\\?\C:"), None);
+        assert_eq!(n(r"\\?\GLOBALROOT\Device\HarddiskVolume3\x"), None);
     }
 
     #[test]

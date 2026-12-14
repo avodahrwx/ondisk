@@ -72,7 +72,7 @@ The second form makes wrappers one-liners: `lfd` is `ondisk -- fd`.
 | `-v`, `--invert` | Print only the items that are *not* on disk (what would have been skipped). |
 | `-x`, `--exec <cmd> [args]` | Run `cmd` once per local file, in parallel (fd-style `{}` placeholders). |
 | `-X`, `--exec-batch <cmd> [args]` | Run `cmd` with as many local files per call as fit in a Windows command line (32,767 chars). |
-| `-j`, `--threads <n>` | Worker threads for folder listings and `-x` (default: logical CPUs). |
+| `-j`, `--threads <n>` | Threads for folder checks and `-x`. Default: logical CPUs for `-x`, and logical CPUs up to 8 for folder checks. |
 | `--all-paths` | Check every path, not only those under a registered sync root (see Decision). |
 | `--remote <keep\|skip>` | What to do with paths on network drives (default `keep`). |
 | `--stats` | On exit, print to stderr: paths in, passed, skipped, folders listed for a verdict, parents listed, attribute reads, links followed, time. |

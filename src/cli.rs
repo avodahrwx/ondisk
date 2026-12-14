@@ -26,6 +26,22 @@ pub struct Options {
     pub lister: Vec<String>,
 }
 
+/// Folder checks stop getting faster past about 8 threads (docs/perf-spec.md), so their
+/// default stops there.
+pub const MAX_DEFAULT_FOLDER_THREADS: usize = 8;
+
+impl Options {
+    /// Threads for folder checks: `-j`, else the logical CPUs, at most 8.
+    pub fn folder_threads(&self, cpus: usize) -> usize {
+        self.threads.unwrap_or(cpus.min(MAX_DEFAULT_FOLDER_THREADS))
+    }
+
+    /// Commands `-x` runs at once: `-j`, else the logical CPUs, as fd does.
+    pub fn command_threads(&self, cpus: usize) -> usize {
+        self.threads.unwrap_or(cpus)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Run(Options),
@@ -224,5 +240,16 @@ mod tests {
     fn help_and_version() {
         assert_eq!(parse_words(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_words(&["-V"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn thread_defaults() {
+        let none = options(&[]);
+        assert_eq!(none.folder_threads(20), 8);
+        assert_eq!(none.folder_threads(4), 4);
+        assert_eq!(none.command_threads(20), 20);
+        let set = options(&["-j", "16"]);
+        assert_eq!(set.folder_threads(20), 16);
+        assert_eq!(set.command_threads(20), 16);
     }
 }

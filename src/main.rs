@@ -29,7 +29,7 @@ Options:
   -v, --invert               print only the items that are not on disk
   -x, --exec <cmd>...        run cmd once per local file (ends at ';' or '--')
   -X, --exec-batch <cmd>...  run cmd with as many local files per call as fit
-  -j, --threads <n>          worker threads (default: logical CPUs)
+  -j, --threads <n>          threads for folder checks and -x (default: logical CPUs; at most 8 for folder checks)
       --all-paths            check every folder, not only sync roots
       --remote <keep|skip>   paths on network drives (default: keep)
       --sync-root <path>     also treat path as a sync root (repeatable)
@@ -125,13 +125,11 @@ fn run(options: &cli::Options) -> io::Result<ExitCode> {
             remote: options.remote,
         },
     );
-    let threads = options
-        .threads
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let settings = pipeline::Settings {
         separator: if options.null { 0 } else { b'\n' },
         invert: options.invert,
-        threads,
+        threads: options.folder_threads(cpus),
         cwd,
     };
     let out_separator = if options.null || options.print0 {
@@ -160,7 +158,7 @@ fn run(options: &cli::Options) -> io::Result<ExitCode> {
             pipeline::run(input, &settings, &classifier, &mut sink).map(|counts| (counts, true))
         }
         Runner::Each(template) => {
-            let mut sink = exec::EachSink::start(template, threads);
+            let mut sink = exec::EachSink::start(template, options.command_threads(cpus));
             pipeline::run(input, &settings, &classifier, &mut sink)
                 .map(|counts| (counts, sink.finish()))
         }

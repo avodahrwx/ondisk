@@ -51,3 +51,4 @@ in these times. findstr is the floor: it reads and writes every line and does no
 |---|---:|---:|---:|---:|---|
 | v1 (d0134e3) | 29 | 301 | 534 | 545 | 0 folders listed, 25311 attribute reads, 0 links followed |
 | 1. Folder attributes from the parent's listing | 32 | 207 | 324 | 353 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |
+| 2. At most 8 folder threads by default | 29 | 162 | 285 | 288 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |

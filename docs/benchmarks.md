@@ -12,15 +12,26 @@ Command: `./bench/bench.ps1 -Path $HOME\.local\share\scoop\apps -Runs 30` (relea
 | `ondisk --all-paths (Decision B)` | 1077.9 ± 246.6 | +166.6% | (2.7x slower) |
 | `ondisk, everything under a sync root` | 1116.5 ± 247.0 | +176.1% | (2.8x slower) |
 
-The numbers are noisy: fd alone varies by about 135 ms between runs, and a first 10-run pass gave
-648 ms, 1158 ms and 1001 ms for the three ondisk rows. The ordering was the same in both passes.
+The numbers are noisy: fd alone varies by about 135 ms between runs. A first 10-run pass gave 397 ms
+for fd alone and 648 ms, 1158 ms and 1001 ms for the three ondisk rows. In both passes fd alone is
+fastest and "nothing under a sync root" is the fastest ondisk row. The other two ondisk rows swap
+places between passes and can't be told apart within the noise.
+
+hyperfine runs the commands through the default shell (cmd.exe). "fd alone" writes to hyperfine's
+null output, while the ondisk rows write through a pipe into a second process, so the overhead
+figures include the pipe and the second process. The same tree with fd piped to a pass-through
+consumer (`findstr /v /c:zzzzqq`, 10 runs) took about 441 ms, against about 404 ms for fd alone.
+
+One ondisk run on this tree reported: 151,544 paths in, 0 folders listed, 24,800 attribute reads
+(one per folder, for link detection), 0 links followed.
 
 ## Targets from the spec
 
 - Under 10% overhead with nothing under a sync root: missed. +89% (765 ms against 404 ms).
 - Under 60% overhead with everything under a sync root: missed. +176% (1117 ms against 404 ms).
-- Decision A against `--all-paths`: about 29% faster (766 ms against 1078 ms), 0.31 s saved. With
-  everything under a sync root, ondisk is no faster than `--all-paths`, as expected.
+- Decision A against `--all-paths`: 766 ms against 1078 ms in the 30-run pass, about 29% or 0.31 s
+  faster. The spread of each row is as large as that difference, so treat it as an estimate. With
+  everything under a sync root, ondisk was about as slow as `--all-paths`, within the noise.
 
-A likely cause, not measured: the tree holds many junctions (scoop's `current` folders), and each costs an open to resolve.
-No tuning was done in this task.
+Per-folder attribute reads for link detection and per-line work in the pipeline are the likely
+costs; profiling is needed. No tuning was done in this task.

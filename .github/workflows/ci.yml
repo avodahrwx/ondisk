@@ -15,4 +15,5 @@ jobs:
       - run: cargo test
       - name: Real placeholders (needs sync-root registration, which hosted runners may refuse)
         run: cargo test --test placeholders -- --ignored
+        timeout-minutes: 10
         continue-on-error: true

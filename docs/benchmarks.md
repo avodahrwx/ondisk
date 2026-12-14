@@ -50,3 +50,4 @@ in these times. findstr is the floor: it reads and writes every line and does no
 | Step | findstr [ms] | Nothing under a sync root [ms] | --all-paths [ms] | Everything under a sync root [ms] | Stats, nothing under a sync root |
 |---|---:|---:|---:|---:|---|
 | v1 (d0134e3) | 29 | 301 | 534 | 545 | 0 folders listed, 25311 attribute reads, 0 links followed |
+| 1. Folder attributes from the parent's listing | 30 | 244 | 508 | 468 | 0 folders listed, 9787 parents listed, 0 attribute reads, 0 links followed |

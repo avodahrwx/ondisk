@@ -136,9 +136,11 @@ fn skips_dehydrated_placeholders_and_unpopulated_folders() {
     let input = b"cloud.txt\nunpopulated\nlocal.txt\nunpopulated\\child.txt\n";
     let (kept, stats) = ondisk(&["--stats", "--sync-root", sync_root], input, &folder);
     assert_eq!(kept, ["local.txt"], "stderr: {stats}");
-    // Exactly one folder is listed: `plain`, whose own attributes and ancestors are local.
-    // `unpopulated` (a not-local folder) and the sync root are never listed, and
-    // `unpopulated\child.txt` is decided from the folder's attributes alone.
+    // Exactly one folder is listed for a verdict: `plain`, whose own attributes and ancestors
+    // are local. `unpopulated` (a not-local folder) is never listed; `unpopulated\child.txt` is
+    // decided from the folder's attributes alone, which come from the listing of `plain`.
+    // (Parents of local folders, such as the populated sync root, are listed to learn their
+    // child folders' attributes; `--stats` counts those as "parents listed".)
     assert!(stats.contains(" 1 folders listed"), "stderr: {stats}");
     let (skipped, stats) = ondisk(&["-v", "--stats", "--sync-root", sync_root], input, &folder);
     assert_eq!(

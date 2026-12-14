@@ -198,13 +198,14 @@ fn run(options: &cli::Options) -> io::Result<ExitCode> {
 fn print_stats(counts: &pipeline::Counts, classifier: &classify::Classifier<'_>, started: Instant) {
     eprintln!(
         "ondisk: {} in, {} on disk, {} not on disk, {} missing, {} remote skipped; \
-         {} folders listed, {} attribute reads, {} links followed; {} ms",
+         {} folders listed, {} parents listed, {} attribute reads, {} links followed; {} ms",
         counts.input,
         counts.on_disk,
         counts.not_on_disk,
         counts.missing,
         counts.remote_skipped,
         classifier.listings.load(Relaxed),
+        classifier.parent_listings.load(Relaxed),
         classifier.queries.load(Relaxed),
         classifier.links.load(Relaxed),
         started.elapsed().as_millis(),

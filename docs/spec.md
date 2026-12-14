@@ -75,7 +75,7 @@ The second form makes wrappers one-liners: `lfd` is `ondisk -- fd`.
 | `-j`, `--threads <n>` | Worker threads for folder listings and `-x` (default: logical CPUs). |
 | `--all-paths` | Check every path, not only those under a registered sync root (see Decision). |
 | `--remote <keep\|skip>` | What to do with paths on network drives (default `keep`). |
-| `--stats` | On exit, print to stderr: paths in, passed, skipped, folders listed, time. |
+| `--stats` | On exit, print to stderr: paths in, passed, skipped, folders listed for a verdict, parents listed, attribute reads, links followed, time. |
 
 Placeholders for `-x`/`-X` follow fd: `{}` path, `{/}` file name, `{//}` parent folder, `{.}` path
 without extension, `{/.}` file name without extension.

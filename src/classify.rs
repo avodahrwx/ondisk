@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::path::{drive_root, is_unc, is_within, normalize, split_parent};
-use crate::source::{AttributeSource, DriveKind, Entry, NOT_LOCAL, REPARSE_POINT};
+use crate::source::{AttributeSource, DIRECTORY, DriveKind, Entry, NOT_LOCAL, REPARSE_POINT};
 
 mod links;
 
@@ -62,6 +62,11 @@ struct FolderInfo {
 const INFO_CACHE_CAP: usize = 65_536;
 /// Links followed in a row before giving up (Windows itself stops at 63).
 const MAX_LINK_HOPS: u32 = 32;
+/// Child folders of one folder, from one listing: lowercase name to attributes.
+type Children = HashMap<String, u32>;
+
+/// Folders whose child folders are cached. Like the folder-info cache, it is cleared when full.
+const CHILDREN_CACHE_CAP: usize = 4_096;
 
 pub struct Classifier<'a> {
     source: &'a dyn AttributeSource,
@@ -70,9 +75,13 @@ pub struct Classifier<'a> {
     infos: Mutex<HashMap<String, FolderInfo>>,
     /// Verdicts of link items, by lowercase link path.
     link_items: Mutex<HashMap<String, ItemVerdict>>,
+    /// Child folders by lowercase folder path; `None` when the folder couldn't be listed.
+    children: Mutex<HashMap<String, Option<Arc<Children>>>>,
     pub listings: AtomicU64,
     pub queries: AtomicU64,
     pub links: AtomicU64,
+    /// Listings made to learn child folders' attributes (not counted in `listings`).
+    pub parent_listings: AtomicU64,
 }
 
 impl<'a> Classifier<'a> {
@@ -83,9 +92,11 @@ impl<'a> Classifier<'a> {
             drives: Mutex::default(),
             infos: Mutex::default(),
             link_items: Mutex::default(),
+            children: Mutex::default(),
             listings: AtomicU64::new(0),
             queries: AtomicU64::new(0),
             links: AtomicU64::new(0),
+            parent_listings: AtomicU64::new(0),
         }
     }
 
@@ -143,12 +154,16 @@ impl<'a> Classifier<'a> {
         }
         self.listings.fetch_add(1, Ordering::Relaxed);
         match self.source.list(folder) {
-            Ok(entries) => FolderVerdict::Listed(
-                entries
-                    .into_iter()
-                    .map(|entry| (entry.name.to_lowercase(), entry))
-                    .collect(),
-            ),
+            Ok(entries) => {
+                // The same listing tells the child folders' attributes; keep them.
+                self.store_children(folder, Some(Arc::new(child_folders(&entries))));
+                FolderVerdict::Listed(
+                    entries
+                        .into_iter()
+                        .map(|entry| (entry.name.to_lowercase(), entry))
+                        .collect(),
+                )
+            }
             Err(_) => FolderVerdict::Unreadable,
         }
     }
@@ -258,9 +273,13 @@ impl<'a> Classifier<'a> {
         }
         let info = match split_parent(folder) {
             None => self.root_info(folder, hops),
-            Some((parent, name)) => {
-                self.child_info(folder, &self.info_at(parent, hops), name, hops)
-            }
+            Some((parent_path, name)) => self.child_info(
+                folder,
+                parent_path,
+                &self.info_at(parent_path, hops),
+                name,
+                hops,
+            ),
         };
         let mut infos = self.infos.lock().unwrap_or_else(PoisonError::into_inner);
         if infos.len() >= INFO_CACHE_CAP {
@@ -293,7 +312,14 @@ impl<'a> Classifier<'a> {
         }
     }
 
-    fn child_info(&self, folder: &str, parent: &FolderInfo, name: &str, hops: u32) -> FolderInfo {
+    fn child_info(
+        &self,
+        folder: &str,
+        parent_path: &str,
+        parent: &FolderInfo,
+        name: &str,
+        hops: u32,
+    ) -> FolderInfo {
         let lexical = FolderInfo {
             real_key: join(&parent.real_key, &name.to_lowercase()),
             ..parent.clone()
@@ -303,8 +329,7 @@ impl<'a> Classifier<'a> {
         if parent.remote || parent.cloud || !parent.exists {
             return lexical;
         }
-        self.queries.fetch_add(1, Ordering::Relaxed);
-        let attrs = self.source.attributes(folder);
+        let attrs = self.child_attributes(folder, parent_path, name);
         let local = FolderInfo {
             cloud: attrs.is_some_and(|attrs| attrs & NOT_LOCAL != 0),
             exists: attrs.is_some(),
@@ -329,6 +354,62 @@ impl<'a> Classifier<'a> {
             ..target_info
         }
     }
+
+    /// Attributes of `folder`, taken from the cached listing of `parent_path` when it shows
+    /// `name`, so one listing serves every sibling. Otherwise (the parent can't be listed, or
+    /// `name` is a short 8.3 name or a folder created after the listing) the folder's own
+    /// attributes are read. Callers have checked that the parent is local, not cloud and not
+    /// remote, so listing it fetches nothing.
+    fn child_attributes(&self, folder: &str, parent_path: &str, name: &str) -> Option<u32> {
+        if let Some(children) = self.children_of(parent_path)
+            && let Some(attrs) = children.get(&name.to_lowercase())
+        {
+            return Some(*attrs);
+        }
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        self.source.attributes(folder)
+    }
+
+    /// The child folders of `folder`, listed once and cached; a failed listing is cached as
+    /// `None`. Two threads may list the same folder at once: both get the same answer, so
+    /// that costs only the duplicate listing.
+    fn children_of(&self, folder: &str) -> Option<Arc<Children>> {
+        let key = folder.to_lowercase();
+        if let Some(cached) = self
+            .children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            return cached.clone();
+        }
+        self.parent_listings.fetch_add(1, Ordering::Relaxed);
+        let children = self
+            .source
+            .list(folder)
+            .ok()
+            .map(|entries| Arc::new(child_folders(&entries)));
+        self.store_children(folder, children.clone());
+        children
+    }
+
+    fn store_children(&self, folder: &str, children: Option<Arc<Children>>) {
+        let mut cache = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= CHILDREN_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(folder.to_lowercase(), children);
+    }
+}
+
+/// The folders among `entries`, by lowercase name. Files are left out: only folders are
+/// ever looked up, and a folder can hold many files.
+fn child_folders(entries: &[Entry]) -> Children {
+    entries
+        .iter()
+        .filter(|entry| entry.attrs & DIRECTORY != 0)
+        .map(|entry| (entry.name.to_lowercase(), entry.attrs))
+        .collect()
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -391,6 +472,117 @@ mod tests {
         );
     }
 
+    /// No listed folder is `folder` or lies under it.
+    pub(super) fn assert_not_listed(source: &FakeSource, folder: &str) {
+        let folder = folder.to_lowercase();
+        let listed = source.listed();
+        assert!(
+            listed.iter().all(|path| !is_within(path, &folder)),
+            "{folder} was listed: {listed:?}"
+        );
+    }
+
+    #[test]
+    fn folder_attributes_come_from_the_parent_listing() {
+        let mut source = FakeSource::default();
+        source.add(r"C:\Users\me\OneDrive\a\b\c.txt", FILE);
+        assert_eq!(
+            verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\a\b\c.txt"),
+            ItemVerdict::OnDisk
+        );
+        assert_eq!(source.queried(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_listing_serves_every_sibling() {
+        let mut source = FakeSource::default();
+        for n in 0..10 {
+            source.add(&format!(r"C:\data\d{n}\f.txt"), FILE);
+        }
+        let classifier = Classifier::new(&source, config(&[ROOT]));
+        for n in 0..10 {
+            let folder = format!(r"C:\data\d{n}");
+            assert!(matches!(
+                classifier.folder_verdict(&folder),
+                FolderVerdict::Pass
+            ));
+        }
+        let data_listings = source.listed().iter().filter(|p| *p == r"c:\data").count();
+        assert_eq!(data_listings, 1, "{:?}", source.listed());
+        assert_eq!(source.queried(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_verdict_listing_also_serves_the_child_folders() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\Users\me\OneDrive\a\f.txt", FILE)
+            .add(r"C:\Users\me\OneDrive\a\b\g.txt", FILE);
+        let classifier = Classifier::new(&source, config(&[ROOT]));
+        for (folder, name) in [
+            (r"C:\Users\me\OneDrive\a", "f.txt"),
+            (r"C:\Users\me\OneDrive\a\b", "g.txt"),
+        ] {
+            let folder_verdict = classifier.folder_verdict(folder);
+            assert_eq!(
+                classifier.item_verdict(folder, &folder_verdict, name),
+                ItemVerdict::OnDisk
+            );
+        }
+        let a_listings = source
+            .listed()
+            .iter()
+            .filter(|p| *p == r"c:\users\me\onedrive\a")
+            .count();
+        assert_eq!(a_listings, 1, "{:?}", source.listed());
+    }
+
+    #[test]
+    fn unlistable_parent_falls_back_to_reading_attributes_once() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\locked\one\f.txt", FILE)
+            .add(r"C:\locked\two\f.txt", FILE)
+            .deny_list(r"C:\locked");
+        let classifier = Classifier::new(&source, config(&[ROOT]));
+        for folder in [r"C:\locked\one", r"C:\locked\two"] {
+            assert!(matches!(
+                classifier.folder_verdict(folder),
+                FolderVerdict::Pass
+            ));
+        }
+        let locked_listings = source
+            .listed()
+            .iter()
+            .filter(|p| *p == r"c:\locked")
+            .count();
+        assert_eq!(locked_listings, 1, "a failed listing is cached too");
+        assert_eq!(source.queried(), [r"c:\locked\one", r"c:\locked\two"]);
+    }
+
+    #[test]
+    fn cloud_folder_found_through_its_parent_listing_is_never_listed() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\Users\me\OneDrive\Photos\2024\a.jpg", FILE)
+            .add(r"C:\Users\me\OneDrive\Photos", DIR | RECALL_ON_DATA_ACCESS);
+        assert_eq!(
+            verdict(
+                &source,
+                config(&[ROOT]),
+                r"C:\Users\me\OneDrive\Photos\2024\a.jpg"
+            ),
+            ItemVerdict::NotOnDisk
+        );
+        assert!(
+            source
+                .listed()
+                .contains(&r"c:\users\me\onedrive".to_string())
+        );
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\Photos");
+        assert_eq!(source.queried(), Vec::<String>::new());
+    }
+
     #[test]
     fn outside_sync_roots_passes_without_listing() {
         let mut source = FakeSource::default();
@@ -399,7 +591,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\work\a.txt"),
             ItemVerdict::OnDisk
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\work");
     }
 
     #[test]
@@ -423,7 +615,7 @@ mod tests {
             ),
             ItemVerdict::NotOnDisk
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\Photos");
     }
 
     #[test]
@@ -449,7 +641,8 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\apps\current\a.exe"),
             ItemVerdict::OnDisk
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\apps\current");
+        assert_not_listed(&source, r"C:\apps\1.0");
     }
 
     #[test]
@@ -524,7 +717,8 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\link\a.jpg"),
             ItemVerdict::NotOnDisk
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\Photos");
+        assert_not_listed(&source, r"C:\link");
     }
 
     #[test]
@@ -541,7 +735,8 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"S:\a.jpg"),
             ItemVerdict::NotOnDisk
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\Photos");
+        assert_not_listed(&source, r"S:\");
     }
 
     #[test]
@@ -551,7 +746,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\nope\a.txt"),
             ItemVerdict::Missing
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\nope");
     }
 
     #[test]
@@ -577,7 +772,8 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\j\a.txt"),
             ItemVerdict::NotOnDisk
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\other\Cloud");
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\j");
     }
 
     #[test]
@@ -612,7 +808,8 @@ mod tests {
             skip.root_verdict(r"\\srv\share\"),
             ItemVerdict::RemoteSkipped
         );
-        assert_eq!(source.listed(), Vec::<String>::new());
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\Photos");
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\Docs");
     }
 
     #[test]

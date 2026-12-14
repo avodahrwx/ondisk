@@ -81,7 +81,7 @@ impl Classifier<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{ROOT, config, verdict};
+    use super::super::tests::{ROOT, assert_not_listed, config, verdict};
     use super::super::{Config, RemoteMode};
     use super::*;
     use crate::source::fake::{DIR, FILE, FakeSource};
@@ -104,13 +104,11 @@ mod tests {
         assert_eq!(check("f_off.txt"), ItemVerdict::NotOnDisk);
         assert_eq!(check("j_on"), ItemVerdict::OnDisk);
         assert_eq!(check("f_on.txt"), ItemVerdict::OnDisk);
-        // Only the sync root itself is ever listed, never a link's target.
-        assert!(
-            source
-                .listed()
-                .iter()
-                .all(|folder| folder == &ROOT.to_lowercase())
-        );
+        // The sync root is listed, but never a link's target or the link itself.
+        assert!(source.listed().contains(&ROOT.to_lowercase()));
+        assert_not_listed(&source, r"C:\other");
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\j_off");
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\j_on");
     }
 
     #[test]
@@ -275,7 +273,9 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\plain.txt"),
             ItemVerdict::OnDisk
         );
-        assert_eq!(source.listed(), [ROOT.to_lowercase()]);
+        assert!(source.listed().contains(&ROOT.to_lowercase()));
+        assert_not_listed(&source, r"C:\other");
+        assert_not_listed(&source, r"C:\Users\me\OneDrive\j");
         assert_eq!(source.resolved(), Vec::<String>::new());
     }
 

@@ -11,6 +11,8 @@ pub const OFFLINE: u32 = 0x0000_1000;
 /// Any of these bits means "not on disk".
 pub const NOT_LOCAL: u32 = RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE;
 pub const REPARSE_POINT: u32 = 0x0000_0400;
+/// The entry is a folder.
+pub const DIRECTORY: u32 = 0x0000_0010;
 /// Reparse tag of a symbolic link (file or folder).
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Reparse tag of a junction or mount point.
@@ -59,7 +61,7 @@ pub trait AttributeSource: Send + Sync {
 
 #[cfg(test)]
 pub mod fake {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::io;
     use std::sync::Mutex;
 
@@ -79,6 +81,8 @@ pub mod fake {
         tags: HashMap<String, u32>,
         links: HashMap<String, String>,
         drives: HashMap<String, DriveKind>,
+        /// Folders whose listing fails, like a folder without list permission.
+        unlistable: HashSet<String>,
         listed: Mutex<Vec<String>>,
         queried: Mutex<Vec<String>>,
         resolved: Mutex<Vec<String>>,
@@ -123,6 +127,12 @@ pub mod fake {
             self
         }
 
+        /// Makes listing `folder` fail, while its own attributes stay readable.
+        pub fn deny_list(&mut self, folder: &str) -> &mut Self {
+            self.unlistable.insert(folder.to_lowercase());
+            self
+        }
+
         /// Folders listed so far, lowercase, in call order.
         pub fn listed(&self) -> Vec<String> {
             self.listed.lock().unwrap().clone()
@@ -149,6 +159,9 @@ pub mod fake {
         fn list(&self, folder: &str) -> io::Result<Vec<Entry>> {
             let key = folder.to_lowercase();
             self.listed.lock().unwrap().push(key.clone());
+            if self.unlistable.contains(&key) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             if !self.entries.contains_key(&key) {
                 return Err(io::ErrorKind::NotFound.into());
             }

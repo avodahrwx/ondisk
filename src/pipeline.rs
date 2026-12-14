@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufWriter, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbounded};
 
 use crate::classify::{Classifier, FolderVerdict, ItemVerdict};
 use crate::path::{normalize, split_parent};
@@ -76,12 +78,13 @@ struct Item {
 type Job = (String, Arc<Slot>);
 
 /// Slots kept for reuse by later items of the same folder. Evicting one is safe:
-/// items already queued hold their own reference.
-const SLOT_CACHE_CAP: usize = 4_096;
+/// items already queued hold their own reference. Kept small: a slot can hold a whole
+/// folder listing, and listers rarely come back to a folder.
+const SLOT_CACHE_CAP: usize = 256;
 /// Items read ahead of the emitter; bounds memory on huge inputs.
 const IN_FLIGHT: usize = 65_536;
 
-pub fn run<R: BufRead + Send>(
+pub fn run<R: BufRead + Send + 'static>(
     input: R,
     settings: &Settings,
     classifier: &Classifier<'_>,
@@ -89,56 +92,99 @@ pub fn run<R: BufRead + Send>(
 ) -> io::Result<Counts> {
     let (item_tx, item_rx) = bounded::<Item>(IN_FLIGHT);
     let (job_tx, job_rx) = unbounded::<Job>();
-    std::thread::scope(|scope| {
+    // Never carries a value: dropping its sender tells the workers to stop.
+    let (stop_tx, stop_rx) = bounded::<()>(0);
+    let panicked = AtomicBool::new(false);
+    let reader_job = ReaderJob {
+        separator: settings.separator,
+        cwd: settings.cwd.clone(),
+        everything_passes: classifier.passes_everything(),
+    };
+    let (emitted, reader) = std::thread::scope(|scope| {
         for _ in 0..settings.threads.max(1) {
             let job_rx = job_rx.clone();
-            scope.spawn(move || {
-                for (folder, slot) in job_rx {
-                    let _ = slot.0.set(classifier.folder_verdict(&folder));
-                }
-            });
+            let stop_rx = stop_rx.clone();
+            let panicked = &panicked;
+            scope.spawn(move || run_worker(classifier, &job_rx, &stop_rx, panicked));
         }
         drop(job_rx);
-        let reader =
-            scope.spawn(move || read_items(input, settings, classifier, &item_tx, &job_tx));
+        drop(stop_rx);
+        // Detached: it may sit in a read on idle input, which must not delay an early exit.
+        let reader = std::thread::spawn(move || read_items(input, &reader_job, &item_tx, &job_tx));
         let emitted = emit(&item_rx, settings.invert, sink);
-        // If the emitter stopped early, this makes the reader's next send fail so it ends.
+        // Whether the emitter finished or failed, no worker is needed any more. On failure this
+        // also makes the reader's next send fail so it ends.
+        drop(stop_tx);
         drop(item_rx);
-        let read = reader.join().expect("reader thread panicked");
-        let counts = emitted?;
-        read?;
-        Ok(counts)
-    })
+        (emitted, reader)
+    });
+    let counts = emitted?;
+    if panicked.load(Ordering::SeqCst) {
+        return Err(io::Error::other("internal error: a folder check panicked"));
+    }
+    // The emitter saw the end of the input, so the reader has finished.
+    reader.join().expect("reader thread panicked")?;
+    Ok(counts)
+}
+
+/// Fills the slot of every job it takes. A panicking check leaves the folder unreadable and
+/// sets `panicked`, so the emitter never waits on a slot nobody will fill.
+fn run_worker(
+    classifier: &Classifier<'_>,
+    jobs: &Receiver<Job>,
+    stop: &Receiver<()>,
+    panicked: &AtomicBool,
+) {
+    loop {
+        let (folder, slot) = select! {
+            recv(jobs) -> job => match job {
+                Ok(job) => job,
+                Err(_) => return,
+            },
+            recv(stop) -> _ => return,
+        };
+        let verdict = catch_unwind(AssertUnwindSafe(|| classifier.folder_verdict(&folder)))
+            .unwrap_or_else(|_| {
+                panicked.store(true, Ordering::SeqCst);
+                FolderVerdict::Unreadable
+            });
+        let _ = slot.0.set(verdict);
+    }
+}
+
+/// Everything the detached reader thread needs, owned.
+struct ReaderJob {
+    separator: u8,
+    cwd: String,
+    everything_passes: bool,
 }
 
 fn read_items<R: BufRead>(
     mut input: R,
-    settings: &Settings,
-    classifier: &Classifier<'_>,
+    job: &ReaderJob,
     items: &Sender<Item>,
     jobs: &Sender<Job>,
 ) -> io::Result<()> {
-    let everything_passes = classifier.passes_everything();
     let mut slots: HashMap<String, Arc<Slot>> = HashMap::new();
     let mut record = Vec::new();
     loop {
         record.clear();
-        if input.read_until(settings.separator, &mut record)? == 0 {
+        if input.read_until(job.separator, &mut record)? == 0 {
             return Ok(());
         }
-        if record.last() == Some(&settings.separator) {
+        if record.last() == Some(&job.separator) {
             record.pop();
         }
-        if settings.separator == b'\n' && record.last() == Some(&b'\r') {
+        if job.separator == b'\n' && record.last() == Some(&b'\r') {
             record.pop();
         }
         if record.is_empty() {
             continue;
         }
-        let pending = if everything_passes {
+        let pending = if job.everything_passes {
             Pending::Ready(ItemVerdict::OnDisk)
         } else {
-            pending_for(&record, &settings.cwd, &mut slots, jobs)
+            pending_for(&record, &job.cwd, &mut slots, jobs)
         };
         if items
             .send(Item {
@@ -174,7 +220,9 @@ fn pending_for(
         }
         let slot = Arc::new(Slot(OnceLock::new()));
         slots.insert(key, Arc::clone(&slot));
-        // Workers only stop once the reader drops its sender, so this can't fail here.
+        // The send fails only if every worker has exited. Workers stop only at the end of the
+        // input or once the emitter is done, and a panicking check doesn't end one, so no item
+        // waits on this slot in that case. Ignoring the result is safe.
         let _ = jobs.send((folder.to_string(), Arc::clone(&slot)));
         slot
     };
@@ -234,6 +282,7 @@ mod tests {
     use crate::classify::{Config, RemoteMode};
     use crate::source::OFFLINE;
     use crate::source::fake::FakeSource;
+    use std::fmt::Write as _;
 
     const FILE: u32 = 0x20;
 
@@ -272,7 +321,13 @@ mod tests {
             cwd: r"C:\work".to_string(),
         };
         let mut sink = VecSink::default();
-        let counts = run(input, &settings, &classifier, &mut sink).unwrap();
+        let counts = run(
+            std::io::Cursor::new(input.to_vec()),
+            &settings,
+            &classifier,
+            &mut sink,
+        )
+        .unwrap();
         (sink.0, counts)
     }
 
@@ -366,7 +421,137 @@ mod tests {
         let (out, counts) = run_with(&source, &[], b"a\nb\n", b'\n', false);
         assert_eq!(out, ["a", "b"]);
         assert_eq!(counts.on_disk, 2);
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
+    }
+
+    /// Serves `data`, then blocks forever, like idle stdin.
+    struct IdleAfter(std::io::Cursor<Vec<u8>>);
+
+    impl io::Read for IdleAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            if n == 0 {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    struct FailingSink(u32);
+
+    impl Sink for FailingSink {
+        fn accept(&mut self, _raw: &[u8]) -> io::Result<()> {
+            self.0 += 1;
+            if self.0 == 3 {
+                // Let the reader consume the whole input and block on it first.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct PanickingSource;
+
+    impl crate::source::AttributeSource for PanickingSource {
+        fn attributes(&self, _path: &str) -> Option<u32> {
+            panic!("boom")
+        }
+        fn list(&self, _folder: &str) -> io::Result<Vec<(String, u32)>> {
+            Ok(Vec::new())
+        }
+        fn drive_kind(&self, _root: &str) -> crate::source::DriveKind {
+            crate::source::DriveKind::Local
+        }
+        fn final_path(&self, _path: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn within_five_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("run did not finish in 5 seconds")
+    }
+
+    fn config(root: &str) -> Config {
+        Config {
+            sync_roots: vec![root.to_lowercase()],
+            all_paths: false,
+            remote: RemoteMode::Keep,
+        }
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            separator: b'\n',
+            invert: false,
+            threads: 4,
+            cwd: r"C:\work".to_string(),
+        }
+    }
+
+    #[test]
+    fn sink_error_returns_promptly() {
+        let mut data = String::new();
+        for line in 0..10 {
+            writeln!(data, r"C:\work\f{line}.txt").unwrap();
+        }
+        let result = within_five_seconds(move || {
+            let source = FakeSource::default();
+            let classifier = Classifier::new(&source, config(r"C:\cloud"));
+            let input = io::BufReader::new(IdleAfter(std::io::Cursor::new(data.into_bytes())));
+            run(input, &settings(), &classifier, &mut FailingSink(0))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn worker_panic_is_an_error_not_a_hang() {
+        let result = within_five_seconds(|| {
+            let classifier = Classifier::new(&PanickingSource, config(r"C:\cloud"));
+            let mut sink = VecSink::default();
+            run(
+                std::io::Cursor::new(b"C:\\cloud\\a.txt\n".to_vec()),
+                &settings(),
+                &classifier,
+                &mut sink,
+            )
+        });
+        assert!(result.unwrap_err().to_string().contains("panicked"));
+    }
+
+    #[test]
+    fn many_folders_past_the_cache_cap() {
+        let mut source = FakeSource::default();
+        let mut input = String::new();
+        let mut expected = Vec::new();
+        for pass in 0..2 {
+            for folder in 0..300 {
+                for (name, attrs) in [("keep.txt", FILE), ("skip.txt", FILE | OFFLINE)] {
+                    let line = format!(r"C:\cloud\d{folder}\{name}");
+                    if pass == 0 {
+                        source.add(&line, attrs);
+                    }
+                    if attrs == FILE {
+                        expected.push(line.clone());
+                    }
+                    input.push_str(&line);
+                    input.push('\n');
+                }
+            }
+        }
+        let (out, counts) = run_with(&source, &[r"C:\cloud"], input.as_bytes(), b'\n', false);
+        assert_eq!(out, expected);
+        assert_eq!(counts.input, 1200);
     }
 
     #[test]

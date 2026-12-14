@@ -1,8 +1,8 @@
 //! Decides, once per folder, whether its entries need checking and what they are.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::path::{drive_root, is_unc, is_within, normalize, split_parent};
 use crate::source::{AttributeSource, DriveKind, NOT_LOCAL, REPARSE_POINT};
@@ -151,27 +151,37 @@ impl<'a> Classifier<'a> {
         }
         let root = drive_root(folder);
         let key = root.to_lowercase();
-        if let Some(kind) = self.drives.lock().expect("drive cache").get(&key) {
+        if let Some(kind) = self
+            .drives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
             return kind.clone();
         }
         let kind = self.source.drive_kind(root);
         self.drives
             .lock()
-            .expect("drive cache")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key, kind.clone());
         kind
     }
 
     fn info(&self, folder: &str) -> FolderInfo {
         let key = folder.to_lowercase();
-        if let Some(info) = self.infos.lock().expect("folder cache").get(&key) {
+        if let Some(info) = self
+            .infos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
             return info.clone();
         }
         let info = match split_parent(folder) {
             None => self.root_info(folder),
             Some((parent, name)) => self.child_info(folder, &self.info(parent), name),
         };
-        let mut infos = self.infos.lock().expect("folder cache");
+        let mut infos = self.infos.lock().unwrap_or_else(PoisonError::into_inner);
         if infos.len() >= INFO_CACHE_CAP {
             infos.clear();
         }
@@ -299,7 +309,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\work\a.txt"),
             ItemVerdict::OnDisk
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]
@@ -323,7 +333,7 @@ mod tests {
             ),
             ItemVerdict::NotOnDisk
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]
@@ -348,7 +358,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\apps\current\a.exe"),
             ItemVerdict::OnDisk
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]
@@ -422,7 +432,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\link\a.jpg"),
             ItemVerdict::NotOnDisk
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]
@@ -439,7 +449,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"S:\a.jpg"),
             ItemVerdict::NotOnDisk
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]
@@ -449,7 +459,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\nope\a.txt"),
             ItemVerdict::Missing
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]
@@ -475,7 +485,7 @@ mod tests {
             verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\j\a.txt"),
             ItemVerdict::NotOnDisk
         );
-        assert!(source.listed().is_empty());
+        assert_eq!(source.listed(), Vec::<String>::new());
     }
 
     #[test]

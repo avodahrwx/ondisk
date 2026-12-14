@@ -1,5 +1,10 @@
 //! Real Cloud Files placeholders. Registers a temporary sync root, so it is opt-in:
 //! `cargo test --test placeholders -- --ignored`
+//!
+//! A hard kill (no unwinding) can leave a sync-root registration behind, named `ondisk-test-<pid>`.
+//! Remove it by deleting the matching key under
+//! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager` (admin), then the
+//! folder under `target\tmp`.
 
 use std::io::Write;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -71,10 +76,10 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        if self.registered {
-            if let Err(error) = self.id.unregister() {
-                eprintln!("cleanup: unregister failed: {error}");
-            }
+        if self.registered
+            && let Err(error) = self.id.unregister()
+        {
+            eprintln!("cleanup: unregister failed: {error}");
         }
         if let Err(error) = std::fs::remove_dir_all(&self.path) {
             eprintln!("cleanup: removing {} failed: {error}", self.path.display());

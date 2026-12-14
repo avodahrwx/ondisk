@@ -10,7 +10,33 @@ fd -e jpg . ~\Pictures | ondisk -X magick mogrify -resize 50% {}
 
 Windows only for now (OneDrive, iCloud, Dropbox and other Cloud Files providers).
 
-Status: design. Nothing is built yet; see [docs/spec.md](docs/spec.md).
+## Install
+
+```powershell
+cargo install --git https://github.com/avodahrwx/ondisk
+```
+
+## Use
+
+```powershell
+fd -e jpg . ~\Pictures | ondisk -X magick mogrify -resize 50% {}
+rg --files -g '*.md' ~ | ondisk -X rg -n TODO
+ondisk -v -- fd . ~\OneDrive            # what is cloud-only?
+```
+
+`ondisk --help` lists every option. Sync folders are found in the registry
+(OneDrive, iCloud, Dropbox and other Cloud Files providers); add others with
+`--sync-root <path>`. Design and limits: [docs/spec.md](docs/spec.md).
+Benchmarks: [docs/benchmarks.md](docs/benchmarks.md).
+
+### Running commands
+
+Paths are passed to the command as separate arguments, never through a shell. If you name
+`cmd /c` yourself, cmd.exe parses the line again, so file names containing `& | < > ^ %` are
+interpreted. Batch files (`.bat`, `.cmd`) given as the program get Rust's escaping.
+
+A file name that starts with `-` can be read as an option by the program. Put `--` before `{}`
+when the program supports it. fd has the same behavior.
 
 ## License
 

@@ -1,6 +1,6 @@
 # ondisk: design spec
 
-Status: approved for planning (2026-12-14).
+Status: v1 implemented (see docs/benchmarks.md).
 
 ## Problem
 
@@ -199,6 +199,36 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
   sync folders given research into a contained way to do it. Open an issue to discuss first.
 - macOS: `SF_DATALESS` from `stat`.
 - Scoop manifest and a DotForge `Tools/ondisk.json` with the `lfd` wrapper.
+
+## Changes made while implementing
+
+- Decision A resolves links instead of listing every linked folder. A folder with the reparse-point
+  bit is opened with attribute-only access once, its real path read with `GetFinalPathNameByHandleW`,
+  and it is checked only if that path is inside a sync root. A `subst` drive is resolved the same way
+  through `QueryDosDeviceW`. Junctions that lead elsewhere (scoop's `current` folders, dotfile links)
+  cost one open each and are never listed.
+- `--sync-root <path>` (repeatable) adds sync roots the registry doesn't know about.
+- `-v` can't be combined with `-x`/`-X`: it would run commands on files that aren't on disk.
+- Missing paths are dropped only in checked folders; elsewhere nothing is looked up, so they pass.
+- `-X` uses an 8,191-character limit for `.bat`/`.cmd` programs, which run through cmd.exe. Rust
+  only finds a batch file by its full name, so `-x npm.cmd`, not `-x npm`.
+- When the output reader goes away (`ondisk | head`), ondisk exits with 0.
+- A link or `subst` drive that leads to a folder carrying a not-local bit is itself treated as not on
+  disk, and every link that isn't already known to be cloud is followed, including links inside a
+  sync root. A folder whose attributes can't be read is never listed when it needs a check.
+- Folder listing stops with an error (instead of a silently short listing) when `FindNextFileW`
+  fails for any reason other than "no more files". Links are opened with `FILE_FLAG_OPEN_NO_RECALL`
+  as well as attribute-only access.
+- A crash in a folder check ends the run with an error instead of hanging, and a closed output
+  (`ondisk | head`) returns at once without waiting for more input.
+- Options that take no value reject `--name=value`; `-j` takes 1 to 512. On an error after the
+  lister has started, ondisk stops and reaps it.
+- With `-X`, `.bat`/`.cmd` programs are costed with the quoting Rust uses for them (every argument
+  quoted, plus the `cmd.exe /e:ON /v:OFF /d /c` wrapper).
+- A sync root registered with no provider running keeps `RECALL_ON_DATA_ACCESS` until the provider
+  populates it; ondisk then treats its whole tree as not on disk. Real providers populate their
+  roots (OneDrive and iCloud roots measured at 0x431 on the development machine), and the opt-in
+  placeholder test marks its root populated for the same reason.
 
 ## Decisions (2026-12-14)
 

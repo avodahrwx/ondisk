@@ -20,6 +20,7 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 struct Root {
     path: PathBuf,
     id: SyncRootId,
+    registered: bool,
 }
 
 impl Root {
@@ -30,6 +31,12 @@ impl Root {
         let _ = std::fs::remove_dir_all(&path);
         // The plain folder exists before registration: creating it afterwards fails (no provider).
         std::fs::create_dir_all(path.join("plain")).unwrap();
+        // From here on every panic cleans up: the guard exists before anything can fail.
+        let mut root = Self {
+            path: path.clone(),
+            id: SyncRootIdBuilder::new(name.clone()).build(),
+            registered: false,
+        };
         let id = SyncRootIdBuilder::new(name)
             .user_security_id(SecurityId::current_user().expect("current user"))
             .build();
@@ -42,7 +49,9 @@ impl Root {
             .with_population_type(PopulationType::Full)
             .with_path(&path)
             .expect("sync root path");
-        id.register(info).expect("register sync root");
+        root.id = id;
+        root.id.register(info).expect("register sync root");
+        root.registered = true;
         // No provider ever populates the root, so do what a provider does: mark it populated.
         let mut placeholder: Placeholder = std::fs::OpenOptions::new()
             .access_mode(0)
@@ -56,32 +65,42 @@ impl Root {
                 None,
             )
             .expect("mark sync root populated");
-        Self { path, id }
+        root
     }
 }
 
 impl Drop for Root {
     fn drop(&mut self) {
-        let _ = self.id.unregister();
-        let _ = std::fs::remove_dir_all(&self.path);
+        if self.registered {
+            if let Err(error) = self.id.unregister() {
+                eprintln!("cleanup: unregister failed: {error}");
+            }
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            eprintln!("cleanup: removing {} failed: {error}", self.path.display());
+        }
     }
 }
 
-fn ondisk(args: &[&str], stdin: &[u8], cwd: &std::path::Path) -> Vec<String> {
+/// Runs ondisk; returns its stdout lines and its stderr.
+fn ondisk(args: &[&str], stdin: &[u8], cwd: &std::path::Path) -> (Vec<String>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ondisk"))
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    String::from_utf8_lossy(&output.stdout)
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "ondisk failed: {stderr}");
+    let lines = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::to_string)
-        .collect()
+        .collect();
+    (lines, stderr)
 }
 
 #[test]
@@ -109,15 +128,20 @@ fn skips_dehydrated_placeholders_and_unpopulated_folders() {
         .expect("folder placeholder");
     std::fs::write(folder.join("local.txt"), "x").unwrap();
     let sync_root = root.path.to_str().unwrap();
-    let input = b"cloud.txt\nunpopulated\nlocal.txt\n";
+    let input = b"cloud.txt\nunpopulated\nlocal.txt\nunpopulated\\child.txt\n";
+    let (kept, stats) = ondisk(&["--stats", "--sync-root", sync_root], input, &folder);
+    assert_eq!(kept, ["local.txt"], "stderr: {stats}");
+    // Exactly one folder is listed: `plain`, whose own attributes and ancestors are local.
+    // `unpopulated` (a not-local folder) and the sync root are never listed, and
+    // `unpopulated\child.txt` is decided from the folder's attributes alone.
+    assert!(stats.contains(" 1 folders listed"), "stderr: {stats}");
+    let (skipped, stats) = ondisk(&["-v", "--stats", "--sync-root", sync_root], input, &folder);
     assert_eq!(
-        ondisk(&["--sync-root", sync_root], input, &folder),
-        ["local.txt"]
+        skipped,
+        ["cloud.txt", "unpopulated", "unpopulated\\child.txt"],
+        "stderr: {stats}"
     );
-    assert_eq!(
-        ondisk(&["-v", "--sync-root", sync_root], input, &folder),
-        ["cloud.txt", "unpopulated"]
-    );
+    assert!(stats.contains(" 1 folders listed"), "stderr: {stats}");
 
     let attrs = std::fs::symlink_metadata(folder.join("cloud.txt"))
         .unwrap()

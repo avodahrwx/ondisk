@@ -139,8 +139,10 @@ symlink or `subst` drive doesn't start with the root's path. Dotfile managers th
 folders with junctions make this common.
 
 - A. Check folders under a sync root, plus folders whose path has a reparse point.
-  Each new folder costs one `GetFileAttributesW` (ancestors included, each cached once), which
-  finds links and not-local bits. A folder reached through a reparse point is checked like a
+  A folder's attributes come from one listing of its parent, which serves every sibling and is
+  cached (ancestors included, each judged once); `GetFileAttributesW` is the fallback when the
+  parent can't be listed. The attributes find links and not-local bits. A parent is listed only
+  after it is known to be local, not cloud and not remote. A folder reached through a reparse point is checked like a
   sync-root folder. Listings happen only where needed.
 - B. Check every folder. Always correct and simplest. Costs about 1.7 µs per file (+50% of an
   fd run on large trees).
@@ -156,8 +158,10 @@ below records what A saves over B.
 listing buffer, with no per-file open. A parent folder that itself has one of the three bits is
 never listed; everything under it is reported not on disk without touching it.
 
-Two caches are used, each cleared when full: 256 folder listings (results waiting for the emitter),
-and 65,536 entries of folder info (attributes, cloud state, resolved links). fd prints each folder's
+Three caches are used, each cleared when full: 256 folder listings (results waiting for the emitter),
+65,536 entries of folder info (attributes, cloud state, resolved links), and the child folders of
+65,536 folders (names and attributes, filled by one listing of each folder, even when it is
+requested from several threads at once). fd prints each folder's
 files close together, so the hit rate is high even with small caches.
 
 ### Network drives

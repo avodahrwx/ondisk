@@ -35,7 +35,7 @@ impl Classifier<'_> {
     /// Judges a link item by where it leads, one hop at a time. Each hop reads the link's
     /// own reparse data (never following it), then judges the target's folder through the
     /// folder-info cache before reading the target's attributes, so a hop onto a network
-    /// share stops before anything there is touched. Nothing is listed.
+    /// share stops before anything there is touched. No link target is listed.
     fn resolve_link_item(&self, link: &str) -> ItemVerdict {
         let mut from = link.to_string();
         let Some(mut raw) = self.read_link(&from) else {
@@ -224,6 +224,7 @@ mod tests {
             ItemVerdict::RemoteSkipped
         );
         assert!(server_untouched(&source), "{:?}", source.queried());
+        assert_not_listed(&source, r"S:\");
     }
 
     #[test]

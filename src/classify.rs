@@ -68,8 +68,9 @@ type Children = HashMap<String, u32>;
 /// One folder's listing, filled once; `None` inside when the folder couldn't be listed.
 type ChildrenCell = Arc<OnceLock<Option<Arc<Children>>>>;
 
-/// Folders whose child folders are cached. Like the folder-info cache, it is cleared when full.
-const CHILDREN_CACHE_CAP: usize = 4_096;
+/// Folders whose child folders are cached; the same size as the folder-info cache, and cleared
+/// when full. A map holds only folder names and attributes.
+const CHILDREN_CACHE_CAP: usize = 65_536;
 
 pub struct Classifier<'a> {
     source: &'a dyn AttributeSource,
@@ -78,7 +79,8 @@ pub struct Classifier<'a> {
     infos: Mutex<HashMap<String, FolderInfo>>,
     /// Verdicts of link items, by lowercase link path.
     link_items: Mutex<HashMap<String, ItemVerdict>>,
-    /// Child folders by lowercase folder path; `None` when the folder couldn't be listed.
+    /// Child folders by lowercase folder path; a folder that couldn't be listed holds `None`
+    /// inside its cell.
     children: Mutex<HashMap<String, ChildrenCell>>,
     pub listings: AtomicU64,
     pub queries: AtomicU64,
@@ -410,8 +412,15 @@ fn child_folders(entries: &[Entry]) -> Children {
     entries
         .iter()
         .filter(|entry| entry.attrs & DIRECTORY != 0)
-        .map(|entry| (entry.name.to_lowercase(), entry.attrs))
-        .collect()
+        .fold(Children::new(), |mut children, entry| {
+            // Two names can fold to one (a case-sensitive folder): keep every bit, so a
+            // not-local bit is never lost.
+            children
+                .entry(entry.name.to_lowercase())
+                .and_modify(|attrs| *attrs |= entry.attrs)
+                .or_insert(entry.attrs);
+            children
+        })
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -512,6 +521,22 @@ mod tests {
         let data_listings = source.listed().iter().filter(|p| *p == r"c:\data").count();
         assert_eq!(data_listings, 1, "{:?}", source.listed());
         assert_eq!(source.queried(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn names_that_fold_together_keep_every_attribute_bit() {
+        let entry = |name: &str, attrs: u32| Entry {
+            name: name.to_string(),
+            attrs,
+            reparse_tag: 0,
+        };
+        let cloud = entry("Foo", DIR | RECALL_ON_DATA_ACCESS);
+        let local = entry("foo", DIR);
+        for entries in [[cloud.clone(), local.clone()], [local, cloud]] {
+            let children = child_folders(&entries);
+            assert_eq!(children.len(), 1);
+            assert_ne!(children["foo"] & NOT_LOCAL, 0, "{children:?}");
+        }
     }
 
     #[test]
@@ -829,6 +854,8 @@ mod tests {
             },
         );
         assert_eq!(skip.root_verdict(r"N:\"), ItemVerdict::RemoteSkipped);
+        assert_not_listed(&source, r"N:\");
+        assert_not_listed(&source, r"\\srv\share");
         assert_eq!(
             skip.root_verdict(r"\\srv\share\"),
             ItemVerdict::RemoteSkipped

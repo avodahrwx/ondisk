@@ -116,6 +116,13 @@ struct Item {
     pending: Pending,
 }
 
+/// The previous line's folder, keyed by its raw bytes up to the last separator. fd prints a
+/// folder's files together, so most lines reuse it without being normalized.
+struct LastFolder {
+    parent: Vec<u8>,
+    slot: Arc<Slot>,
+}
+
 enum Job {
     Folder(Arc<Slot>),
     Root(Arc<RootSlot>),
@@ -244,6 +251,7 @@ fn read_items<R: BufRead>(
     jobs: &Sender<Job>,
 ) -> io::Result<()> {
     let mut slots: HashMap<String, Arc<Slot>> = HashMap::new();
+    let mut last: Option<LastFolder> = None;
     let mut record = Vec::new();
     loop {
         record.clear();
@@ -262,15 +270,11 @@ fn read_items<R: BufRead>(
         let pending = if job.everything_passes {
             Pending::Ready(ItemVerdict::OnDisk)
         } else {
-            pending_for(&record, &job.cwd, &mut slots, jobs)
+            pending_for(&record, &job.cwd, &mut slots, &mut last, jobs)
         };
-        if items
-            .send(Item {
-                raw: record.clone(),
-                pending,
-            })
-            .is_err()
-        {
+        // Moved, not copied: the next line starts a new buffer.
+        let raw = std::mem::take(&mut record);
+        if items.send(Item { raw, pending }).is_err() {
             return Ok(());
         }
     }
@@ -280,8 +284,16 @@ fn pending_for(
     record: &[u8],
     cwd: &str,
     slots: &mut HashMap<String, Arc<Slot>>,
+    last: &mut Option<LastFolder>,
     jobs: &Sender<Job>,
 ) -> Pending {
+    let split = raw_parent(record);
+    if let (Some((parent, name)), Some(previous)) = (split, last.as_ref())
+        && previous.parent == parent
+    {
+        return Pending::Folder(Arc::clone(&previous.slot), name_key(name));
+    }
+    *last = None;
     let text = String::from_utf8_lossy(record);
     let Some(full) = normalize(&text, cwd) else {
         return Pending::Ready(ItemVerdict::Missing);
@@ -306,7 +318,36 @@ fn pending_for(
         let _ = jobs.send(Job::Folder(Arc::clone(&slot)));
         slot
     };
+    if let Some((parent, _)) = split {
+        *last = Some(LastFolder {
+            parent: parent.to_vec(),
+            slot: Arc::clone(&slot),
+        });
+    }
     Pending::Folder(slot, name.to_lowercase())
+}
+
+/// Splits a raw line at its last separator (`\` or `/`) when the part after it is a plain
+/// name, so the line's folder depends only on the part before. Names made only of `.`, `\r`
+/// and `\n` don't count: `normalize` treats `.` and `..` as steps and trims a trailing
+/// `\r`/`\n`, so such a line's folder is not the part before.
+fn raw_parent(record: &[u8]) -> Option<(&[u8], &[u8])> {
+    let cut = record
+        .iter()
+        .rposition(|&byte| byte == b'\\' || byte == b'/')?;
+    let (parent, name) = (&record[..cut], &record[cut + 1..]);
+    name.iter()
+        .any(|&byte| !matches!(byte, b'.' | b'\r' | b'\n'))
+        .then_some((parent, name))
+}
+
+/// The lowercase item name `normalize` and `split_parent` would give for a plain name.
+/// Splitting at an ASCII separator never cuts a UTF-8 sequence, so decoding the name alone
+/// gives the same text as decoding the whole line.
+fn name_key(name: &[u8]) -> String {
+    String::from_utf8_lossy(name)
+        .trim_end_matches(['\r', '\n'])
+        .to_lowercase()
 }
 
 /// The slot's value. If nobody has started the check, the caller does it now (`check`);
@@ -878,5 +919,56 @@ mod tests {
             sink.flush().unwrap();
         }
         assert_eq!(buffer, b"a\0b\0");
+    }
+
+    #[test]
+    fn raw_parent_splits_only_before_plain_names() {
+        assert_eq!(
+            raw_parent(br"C:\a\b.txt"),
+            Some((&br"C:\a"[..], &b"b.txt"[..]))
+        );
+        assert_eq!(
+            raw_parent(b"C:/a/b.txt"),
+            Some((&b"C:/a"[..], &b"b.txt"[..]))
+        );
+        assert_eq!(raw_parent(b"b.txt"), None);
+        assert_eq!(raw_parent(br"C:\a\.."), None);
+        assert_eq!(raw_parent(br"C:\a\."), None);
+        assert_eq!(raw_parent(br"C:\a\"), None);
+        assert_eq!(raw_parent(b"C:\\a\\.\r"), None);
+        assert_eq!(raw_parent(br"C:\a\..."), None);
+    }
+
+    #[test]
+    fn a_dot_dot_line_never_shares_a_folder_with_its_neighbors() {
+        // `C:\cloud\sub\..` is the item `cloud` in `C:\`, outside the sync root, so it passes.
+        // `sub\b.txt` has the same raw parent but lives in `C:\cloud\sub`: it must be checked.
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\cloud\sub\a.txt", FILE)
+            .add(r"C:\cloud\sub\b.txt", FILE | OFFLINE);
+        let input = b"C:\\cloud\\sub\\..\nC:\\cloud\\sub\\b.txt\nC:\\cloud\\sub\\a.txt\n";
+        let (out, counts) = run_with(&source, &[r"C:\cloud"], input, b'\n', false);
+        assert_eq!(out, [r"C:\cloud\sub\..", r"C:\cloud\sub\a.txt"]);
+        assert_eq!(counts.not_on_disk, 1);
+    }
+
+    #[test]
+    fn lines_of_one_folder_share_one_check() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\cloud\a.txt", FILE)
+            .add(r"C:\cloud\b.txt", FILE | OFFLINE)
+            .add(r"C:\cloud\c.txt", FILE);
+        let (out, _) = run_with(
+            &source,
+            &[r"C:\cloud"],
+            b"C:\\cloud\\a.txt\nC:/cloud/B.TXT\nC:\\cloud\\c.txt\r\n",
+            b'\n',
+            false,
+        );
+        assert_eq!(out, [r"C:\cloud\a.txt", r"C:\cloud\c.txt"]);
+        let cloud_listings = source.listed().iter().filter(|p| *p == r"c:\cloud").count();
+        assert_eq!(cloud_listings, 1);
     }
 }

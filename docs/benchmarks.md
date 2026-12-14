@@ -54,3 +54,4 @@ in these times. findstr is the floor: it reads and writes every line and does no
 | 2. At most 8 folder threads by default | 29 | 162 | 285 | 288 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |
 | 3. The emitter claims unstarted folder checks | 29 | 160 | 286 | 290 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |
 | 4. Flush after 2 ms of quiet | 29 | 159 | 268 | 357 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |
+| 5. Reuse the previous line's folder; move records | 32 | 119 | 273 | 264 | 0 folders listed, 3623 parents listed, 0 attribute reads, 0 links followed |

@@ -43,6 +43,21 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value)),
             _ => (arg, None),
         };
+        let takes_no_value = matches!(
+            name,
+            "--help"
+                | "--version"
+                | "--null"
+                | "--print0"
+                | "--invert"
+                | "--all-paths"
+                | "--stats"
+                | "--exec"
+                | "--exec-batch"
+        );
+        if inline.is_some() && takes_no_value {
+            return Err(format!("{name} takes no value"));
+        }
         match name {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
@@ -123,8 +138,8 @@ fn value(
 
 fn parse_threads(text: &str) -> Result<usize, String> {
     match text.parse::<usize>() {
-        Ok(0) | Err(_) => Err(format!("-j takes a positive number, not {text}")),
-        Ok(n) => Ok(n),
+        Ok(n @ 1..=512) => Ok(n),
+        _ => Err(format!("-j takes a number from 1 to 512, not {text}")),
     }
 }
 
@@ -162,6 +177,8 @@ mod tests {
         assert_eq!(o.remote, RemoteMode::Skip);
         assert_eq!(o.sync_roots, [r"D:\x"]);
         assert_eq!(options(&["-j8"]).threads, Some(8));
+        assert_eq!(options(&["--threads=2"]).threads, Some(2));
+        assert_eq!(options(&[r"--sync-root=D:\x"]).sync_roots, [r"D:\x"]);
     }
 
     #[test]
@@ -184,6 +201,19 @@ mod tests {
         assert!(parse_words(&["--"]).is_err());
         assert!(parse_words(&["--remote", "maybe"]).is_err());
         assert!(parse_words(&["-j", "0"]).is_err());
+        assert!(parse_words(&["-j", "513"]).is_err());
+        assert!(parse_words(&["--threads=100000"]).is_err());
+        assert_eq!(options(&["-j512"]).threads, Some(512));
+        for stray in [
+            "--invert=false",
+            "--stats=0",
+            "--exec=rm",
+            "--help=x",
+            "--exec-batch=rm",
+            "--null=1",
+        ] {
+            assert!(parse_words(&[stray, "{}", ";"]).is_err(), "{stray}");
+        }
         assert!(parse_words(&["-x", "a", ";", "-X", "b"]).is_err());
         assert!(parse_words(&["-v", "-x", "echo"]).is_err());
     }

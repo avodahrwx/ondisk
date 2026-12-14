@@ -112,7 +112,7 @@ fn nul_crlf_and_forward_slashes() {
         b"cloud/local.txt\r\ncloud/remote.txt\r\n",
         dir.path(),
     );
-    assert_eq!(lines(&out), ["cloud/local.txt"]);
+    assert_eq!(out.stdout, b"cloud/local.txt\n");
 }
 
 #[test]
@@ -201,6 +201,7 @@ fn exec_runs_only_on_local_files() {
         input,
         dir.path(),
     );
+    assert!(each.status.success());
     assert_eq!(lines(&each), ["local.txt"]);
 }
 
@@ -229,4 +230,110 @@ fn help_version_and_usage_errors() {
         String::from_utf8_lossy(&ondisk(&["-V"], b"", dir.path()).stdout).starts_with("ondisk ")
     );
     assert_eq!(ondisk(&["--bogus"], b"", dir.path()).status.code(), Some(1));
+}
+
+/// `<tmp>/cloud/gone/a.txt`, where the folder `gone` itself is offline.
+fn offline_folder_tree() -> (tempfile::TempDir, PathBuf) {
+    let (dir, cloud) = tree();
+    let gone = cloud.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::write(gone.join("a.txt"), "x").unwrap();
+    set_offline(&gone);
+    (dir, cloud)
+}
+
+fn assert_nothing_listed(out: &Output) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(stderr.contains("0 folders listed"), "{stderr}");
+}
+
+#[test]
+fn offline_folder_in_a_sync_root_is_never_listed() {
+    let (dir, cloud) = offline_folder_tree();
+    let out = ondisk(
+        &["--stats", "--sync-root", cloud.to_str().unwrap()],
+        b"cloud\\gone\\a.txt\n",
+        dir.path(),
+    );
+    assert_nothing_listed(&out);
+}
+
+#[test]
+fn junction_to_an_offline_folder_is_never_listed() {
+    let (dir, cloud) = offline_folder_tree();
+    let link = dir.path().join("link2");
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(cloud.join("gone"))
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let out = ondisk(
+        &["--stats", "--sync-root", cloud.to_str().unwrap()],
+        b"link2\\a.txt\n",
+        dir.path(),
+    );
+    assert_nothing_listed(&out);
+}
+
+#[test]
+fn failing_commands_give_exit_code_1() {
+    let (dir, cloud) = tree();
+    let root = cloud.to_str().unwrap();
+    let input = b"cloud\\local.txt\n";
+    let each = ondisk(
+        &["--sync-root", root, "-x", "no-such-program-ondisk", "{}"],
+        input,
+        dir.path(),
+    );
+    assert_eq!(each.status.code(), Some(1));
+    let batch = ondisk(
+        &[
+            "--sync-root",
+            root,
+            "-X",
+            "cmd",
+            "/c",
+            "type",
+            "ondisk-no-such-file",
+            "{}",
+        ],
+        input,
+        dir.path(),
+    );
+    assert_eq!(batch.status.code(), Some(1));
+}
+
+#[test]
+fn lister_failures_give_exit_codes() {
+    let (dir, cloud) = tree();
+    let spawn_fail = ondisk(&["--", "no-such-lister-ondisk"], b"", dir.path());
+    assert_eq!(spawn_fail.status.code(), Some(1));
+    let big = ondisk(&["--", "cmd", "/c", "exit 300"], b"", dir.path());
+    assert_eq!(big.status.code(), Some(1));
+    // The lister's code wins over a failing command.
+    let both = ondisk(
+        &[
+            "--sync-root",
+            cloud.to_str().unwrap(),
+            "-x",
+            "no-such-program-ondisk",
+            "{}",
+            ";",
+            "--",
+            "cmd",
+            "/c",
+            "echo cloud\\local.txt& exit 3",
+        ],
+        b"",
+        dir.path(),
+    );
+    assert_eq!(both.status.code(), Some(3));
 }

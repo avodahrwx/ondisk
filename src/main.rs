@@ -152,23 +152,31 @@ fn run(options: &cli::Options) -> io::Result<ExitCode> {
         None => Box::new(BufReader::with_capacity(1 << 16, io::stdin())),
     };
 
-    let (counts, commands_ok) = match runner {
+    // Single exit point after the spawn: on error the lister is reaped, not left running.
+    let outcome = match runner {
         Runner::Print => {
             let mut sink = pipeline::WriteSink::new(io::stdout().lock(), out_separator);
-            (
-                pipeline::run(input, &settings, &classifier, &mut sink)?,
-                true,
-            )
+            pipeline::run(input, &settings, &classifier, &mut sink).map(|counts| (counts, true))
         }
         Runner::Each(template) => {
             let mut sink = exec::EachSink::start(template, threads);
-            let counts = pipeline::run(input, &settings, &classifier, &mut sink)?;
-            (counts, sink.finish())
+            pipeline::run(input, &settings, &classifier, &mut sink)
+                .map(|counts| (counts, sink.finish()))
         }
         Runner::Batch(template) => {
             let mut sink = exec::BatchSink::new(template);
-            let counts = pipeline::run(input, &settings, &classifier, &mut sink)?;
-            (counts, sink.finish())
+            pipeline::run(input, &settings, &classifier, &mut sink)
+                .map(|counts| (counts, sink.finish()))
+        }
+    };
+    let (counts, commands_ok) = match outcome {
+        Ok(done) => done,
+        Err(error) => {
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
         }
     };
 

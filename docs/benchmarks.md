@@ -39,3 +39,14 @@ One ondisk run on this tree reported: 151,544 paths in, 0 folders listed, 24,800
 
 Per-folder attribute reads for link detection and per-line work in the pipeline are the likely
 costs; profiling is needed. No tuning was done in this task.
+
+## Performance work
+
+Each row is one step of `docs/perf-spec.md`, measured with
+`./bench/bench-list.ps1 -Path $HOME\.local\share\scoop\apps -Runs 10 -Label <step>` on a release
+build. The path list is read from a file and the output is discarded, so fd and the pipe are not
+in these times. findstr is the floor: it reads and writes every line and does nothing else.
+
+| Step | findstr [ms] | Nothing under a sync root [ms] | --all-paths [ms] | Everything under a sync root [ms] | Stats, nothing under a sync root |
+|---|---:|---:|---:|---:|---|
+| v1 (d0134e3) | 29 | 301 | 534 | 545 | 0 folders listed, 25311 attribute reads, 0 links followed |

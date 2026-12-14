@@ -3,6 +3,7 @@ compile_error!("ondisk supports Windows only for now");
 
 mod classify;
 mod path;
+mod pipeline;
 mod source;
 mod sys;
 

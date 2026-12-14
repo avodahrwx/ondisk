@@ -154,7 +154,7 @@ impl AttributeSource for Win32Source {
     }
 }
 
-/// Folders registered with the Cloud Files API by any provider (OneDrive, iCloud,
+/// Folders registered with the Cloud Files API by any provider (`OneDrive`, iCloud,
 /// Dropbox and others), for every user on the machine. Including other users' roots
 /// costs nothing: their paths never match this user's files.
 ///

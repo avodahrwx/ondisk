@@ -10,7 +10,7 @@ client download it. A broad search or batch job over a folder tree can then pull
 cloud and fill the disk.
 
 `ondisk` is a small, fast filter. It takes a list of paths from any tool and passes on only the
-ones whose data is fully on the local disk. Whatever comes next only ever sees local files.
+ones whose data is fully on the local disk.
 
 ## Goals
 
@@ -31,17 +31,17 @@ ones whose data is fully on the local disk. Whatever comes next only ever sees l
 
 ## Background: how a file is marked as not on disk
 
-Measured and researched 2026-12-14 (prototype in the DotForge session; sources at the end).
+Measured 2026-12-14 with a C# prototype on Windows 11. Sources are listed at the end.
 
 | Attribute | Value | Meaning |
 |---|---|---|
-| `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` | `0x00400000` | File: not all data is local; reading it fetches the rest. Folder: some entries are virtual; **listing it** fetches them. |
+| `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` | `0x00400000` | File: not all data is local; reading it fetches the rest. Folder: some entries are virtual; listing it fetches them. |
 | `FILE_ATTRIBUTE_RECALL_ON_OPEN` | `0x00040000` | Opening the item fetches it (older providers, folders not yet populated). |
 | `FILE_ATTRIBUTE_OFFLINE` | `0x00001000` | Data is on offline storage (HSM, older OneDrive). |
 
-Reading attributes never triggers a recall. **An item is "on disk" when none of these three bits is
-set.** Pinned/unpinned (`0x80000`/`0x100000`) describe the user's intent, not where the data is, so
-they're ignored. A partly hydrated file keeps `RECALL_ON_DATA_ACCESS` and is excluded.
+Reading attributes never triggers a recall. An item counts as on disk when none of these three bits
+is set. The pinned and unpinned bits (`0x80000`/`0x100000`) record what the user asked the provider to
+keep, so `ondisk` ignores them. A partly hydrated file keeps `RECALL_ON_DATA_ACCESS` and is excluded.
 
 ### Cost of checking (151,545 files, scoop\apps, warm cache)
 
@@ -49,7 +49,7 @@ they're ignored. A partly hydrated file keeps `RECALL_ON_DATA_ACCESS` and is exc
 |---|---|---|
 | fd alone (walk + print) | 509 ms | 3.4 µs |
 | `GetFileAttributesW` on each path, compiled, parallel | 2,016 ms | 13 µs |
-| **List each parent folder once, read attributes from the listing, parallel** | **261 ms** | **1.7 µs** |
+| List each parent folder once, read attributes from the listing, parallel | 261 ms | 1.7 µs |
 
 Checking path by path costs four times fd's entire run. Listing each parent folder once costs
 about half of it, and nothing at all for folders known to be outside every sync root (see Decision).
@@ -84,13 +84,13 @@ without extension, `{/.}` file name without extension.
 
 - Output strings are the input strings, unchanged (relative stays relative, `/` stays `/`). Paths are
   resolved against the current folder only to check them.
-- **Order is kept.** Folder listings run ahead in parallel; output waits for its own result, so a
+- Order is kept. Folder listings run ahead in parallel; output waits for its own result, so a
   sorted input (`git ls-files`, `fd -j1`) stays sorted.
 - Folders in the input (`fd -t d`) are checked the same way: a folder with any of the three bits is
   dropped, because listing it would fetch entries.
 - A path that no longer exists, or can't be read, is dropped and counted (`--stats`). It's never an
   error, since listers race with the file system.
-- **Lister exec flags are refused.** With `-- fd ...`, `ondisk` refuses `-x`/`-X`/`--exec`/`--exec-batch`
+- Lister exec flags are refused. With `-- fd ...`, `ondisk` refuses `-x`/`-X`/`--exec`/`--exec-batch`
   in fd's arguments and names its own `-x`/`-X` instead. fd would run the command before the filter.
   This is the only lister-specific rule (a small table, so `rg`/`es` can be added).
 - Exit code: the lister's exit code if it failed, else `1` on an `ondisk` error, `0` otherwise.
@@ -129,25 +129,24 @@ ordered emitter: wait for the item's folder result; pass/skip; write or queue fo
 Read once at startup from
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\*\UserSyncRoots`,
 value named by the current user's SID (sub-millisecond). This finds OneDrive, iCloud Drive, iCloud
-Photos, Dropbox and any other Cloud Files provider. On this machine: `~\OneDrive`, `~\iCloudDrive`,
-`~\iCloudPhotos\Photos`. The roots are stored canonical (case-folded, `\`, no trailing separator) and
+Photos, Dropbox and any other Cloud Files provider. The roots are stored canonical (case-folded, `\`, no trailing separator) and
 matched on whole path components.
 
 ### Decision: which paths get checked
 
 The prefix test is free, but it is lexical: a path that reaches a sync root through a junction,
-symlink or `subst` drive doesn't start with the root's path. Your `~/.config/*` folders are junctions,
-so this is a real case.
+symlink or `subst` drive doesn't start with the root's path. Dotfile managers that link config
+folders with junctions make this common.
 
-- **A. Check folders under a sync root, plus folders whose path has a reparse point (recommended).**
+- A. Check folders under a sync root, plus folders whose path has a reparse point.
   The cache also stores each folder's own attributes, taken from its parent's listing. A folder
   reached through a reparse point is checked like a sync-root folder. Cost: one cached lookup per new
   folder; listings only where needed.
-- **B. Check every folder.** Always correct and simplest. Costs about 1.7 µs per file (+50% of an
+- B. Check every folder. Always correct and simplest. Costs about 1.7 µs per file (+50% of an
   fd run on large trees).
-- **C. Prefix test only.** Fastest, but misses junctions. Only behind a flag.
+- C. Prefix test only. Fastest, but misses junctions. Only behind a flag.
 
-Decided (2026-12-14): **A** by default, with `--all-paths` (B) as the escape hatch. The benchmark
+Decided (2026-12-14): A by default, with `--all-paths` (B) as the escape hatch. The benchmark
 below records what A saves over B.
 
 ### Folder listing
@@ -155,7 +154,7 @@ below records what A saves over B.
 `FindFirstFileExW` with `FindExInfoBasic` (skips 8.3 names) and `FIND_FIRST_EX_LARGE_FETCH`, or
 `NtQueryDirectoryFile` with a 64 KiB buffer if measurably faster. Both return attributes in the
 listing buffer, with no per-file open. A parent folder that itself has one of the three bits is
-**never listed**: everything under it is reported not on disk without touching it.
+never listed; everything under it is reported not on disk without touching it.
 
 The cache is bounded (LRU by folder, default 4,096 entries). fd prints each folder's files close
 together, so the hit rate is high even with a small cache.
@@ -178,26 +177,26 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
 
 - Unit tests on the fake: classification, order preservation, folder cache, `-x`/`-X` batching at
   the 32,767-character limit, CRLF and NUL input, relative paths, lister exec-flag refusal.
-- Integration tests with **real placeholders**: register a temporary sync root with the
+- Integration tests with real placeholders: register a temporary sync root with the
   `cloud-filter` crate (a safe Cloud Filter API wrapper), create hydrated, dehydrated and partial
   placeholders plus an unpopulated folder, and check that `ondisk` passes only the hydrated ones.
-  The test provider **fails every fetch callback**, so any recall makes the test fail loudly.
+  The test provider fails every fetch callback, so any recall fails the test.
   Runs on Windows CI (NTFS).
 - Benchmarks (`hyperfine`) on a fixed tree of about 150k files, 0% / 1% / 100% under a sync root:
   `fd` vs `fd | ondisk` (A and B). Target: under 10% overhead at 0%, under 60% at 100%.
 
 ## Known limits
 
-- Folders fd walks into are not ondisk's to protect: if a sync folder's listing isn't local, fd's
-  walk fetches it (metadata only) before `ondisk` sees anything. OneDrive keeps its whole tree local,
+- `ondisk` can't protect the walk itself. If a sync folder's listing isn't local, fd's walk fetches
+  it (names and metadata, no file data) before `ondisk` sees anything. OneDrive keeps its whole tree local,
   so this is rare. The full fix is in the walker (below).
 - Other programs (antivirus, Windows Search, thumbnailers) can still hydrate files; out of scope.
 
 ## Later
 
 - Propose a placeholder-skip option for BurntSushi's `ignore` crate, the walker under both fd and
-  rg. That would fix walking too, at no cost. BurntSushi asked for exactly this research in
-  ripgrep #1218. Open an issue to discuss first.
+  rg, which would also fix the walk. In ripgrep #1218 BurntSushi said he would reconsider skipping
+  sync folders given research into a contained way to do it. Open an issue to discuss first.
 - macOS: `SF_DATALESS` from `stat`.
 - Scoop manifest and a DotForge `Tools/ondisk.json` with the `lfd` wrapper.
 

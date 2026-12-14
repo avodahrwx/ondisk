@@ -206,10 +206,8 @@ impl<'a> Classifier<'a> {
             cloud,
             exists: attrs.is_some(),
         };
-        // Resolve a link only when it could lead into a sync root we don't already see.
-        let follow = attrs.is_some_and(|attrs| attrs & REPARSE_POINT != 0)
-            && !cloud
-            && !self.in_sync_root(&lexical);
+        // Resolve every link that isn't already cloud: its target may be a cloud folder.
+        let follow = attrs.is_some_and(|attrs| attrs & REPARSE_POINT != 0) && !cloud;
         if !follow {
             return local;
         }
@@ -463,6 +461,30 @@ mod tests {
         assert_eq!(
             verdict(&source, config(&[ROOT]), r"C:\Users\me\Elsewhere\x\a.txt"),
             ItemVerdict::OnDisk
+        );
+    }
+
+    #[test]
+    fn link_inside_a_sync_root_to_an_outside_cloud_folder_is_not_listed() {
+        let mut source = FakeSource::default();
+        source
+            .link(r"C:\Users\me\OneDrive\j", r"C:\other\Cloud")
+            .add(r"C:\other\Cloud", DIR | RECALL_ON_DATA_ACCESS)
+            .add(r"C:\Users\me\OneDrive\j\a.txt", FILE);
+        assert_eq!(
+            verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\j\a.txt"),
+            ItemVerdict::NotOnDisk
+        );
+        assert!(source.listed().is_empty());
+    }
+
+    #[test]
+    fn dangling_link_is_checked_and_reports_missing() {
+        let mut source = FakeSource::default();
+        source.link(r"C:\Users\me\OneDrive\d", r"C:\nowhere");
+        assert_eq!(
+            verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\d\a.txt"),
+            ItemVerdict::Missing
         );
     }
 }

@@ -5,8 +5,11 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbounded};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, select, unbounded,
+};
 
 use crate::classify::{Classifier, FolderVerdict, ItemVerdict};
 use crate::path::{normalize, split_parent};
@@ -124,6 +127,10 @@ enum Job {
 const SLOT_CACHE_CAP: usize = 256;
 /// Items read ahead of the emitter; bounds memory on huge inputs.
 const IN_FLIGHT: usize = 65_536;
+/// How long the emitter waits for more input before flushing what it has. Short enough that
+/// a viewer like fzf shows results at once; long enough that a fast input isn't flushed line
+/// by line.
+const FLUSH_AFTER: Duration = Duration::from_millis(2);
 
 pub fn run<R: BufRead + Send + 'static>(
     input: R,
@@ -330,14 +337,18 @@ fn emit(
     loop {
         let item = match items.try_recv() {
             Ok(item) => item,
-            Err(TryRecvError::Empty) => {
-                // Nothing ready: show what we have before blocking (keeps fzf responsive).
-                sink.flush()?;
-                match items.recv() {
-                    Ok(item) => item,
-                    Err(_) => break,
+            Err(TryRecvError::Empty) => match items.recv_timeout(FLUSH_AFTER) {
+                Ok(item) => item,
+                Err(RecvTimeoutError::Timeout) => {
+                    // The input has paused: show what we have before blocking.
+                    sink.flush()?;
+                    match items.recv() {
+                        Ok(item) => item,
+                        Err(_) => break,
+                    }
                 }
-            }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
             Err(TryRecvError::Disconnected) => break,
         };
         let verdict = match &item.pending {
@@ -645,6 +656,58 @@ mod tests {
             run(input, &settings(), &classifier, &mut FailingSink(0))
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Reports, at each flush, how many items were accepted and how long ago the last one was.
+    struct FlushProbe {
+        accepted: usize,
+        last: std::time::Instant,
+        flushes: std::sync::mpsc::Sender<(usize, std::time::Duration)>,
+    }
+
+    impl Sink for FlushProbe {
+        fn accept(&mut self, _raw: &[u8]) -> io::Result<()> {
+            self.accepted += 1;
+            self.last = std::time::Instant::now();
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = self.flushes.send((self.accepted, self.last.elapsed()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn waiting_output_is_flushed_soon_after_the_input_pauses() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The run never ends (the input idles forever); the thread is left behind.
+        std::thread::spawn(move || {
+            let source = FakeSource::default();
+            let classifier = Classifier::new(&source, config(r"C:\cloud"));
+            let input = io::BufReader::new(IdleAfter(std::io::Cursor::new(
+                b"C:\\work\\a.txt\nC:\\work\\b.txt\n".to_vec(),
+            )));
+            let mut sink = FlushProbe {
+                accepted: 0,
+                last: std::time::Instant::now(),
+                flushes: tx,
+            };
+            let _ = run(input, &settings(), &classifier, &mut sink);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (accepted, since_last) = rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("no flush with both items within 5 s");
+            if accepted == 2 {
+                // The target is 2 ms; the limit is loose because CI machines stall.
+                assert!(
+                    since_last < std::time::Duration::from_millis(500),
+                    "{since_last:?}"
+                );
+                break;
+            }
+        }
     }
 
     #[test]

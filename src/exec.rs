@@ -42,7 +42,11 @@ const TOKENS: [(&str, Placeholder); 5] = [
 const EXE_LIMIT: usize = 32_767;
 /// .bat and .cmd files run through cmd.exe, whose command line is much shorter.
 const BATCH_FILE_LIMIT: usize = 8_191;
-/// Room for what Rust adds when it builds the command line (cmd.exe's own prefix for batch files).
+/// What Rust's std puts in front of a batch file's command line: it runs
+/// `cmd.exe /e:ON /v:OFF /d /c "<program> <args>"`, so these characters count toward the limit.
+const BATCH_FILE_PREFIX: &str = "cmd.exe /e:ON /v:OFF /d /c \"\"";
+/// Slack below each command-line limit, for rounding in the length estimate and for
+/// anything the environment adds. The cmd.exe prefix is counted exactly in `BATCH_FILE_PREFIX`.
 const MARGIN: usize = 512;
 
 #[derive(Clone, Debug)]
@@ -168,8 +172,19 @@ fn fill(hole: Placeholder, path: &str) -> String {
 }
 
 /// UTF-16 units `arg` takes in a Windows command line, quoting included, plus one separating space.
+/// Quotes only when the argument needs them, as an executable's arguments are passed.
 pub fn quoted_len(arg: &str) -> usize {
-    let needs_quotes = arg.is_empty() || arg.contains([' ', '\t']);
+    quoted_len_with(arg, false)
+}
+
+/// Like `quoted_len`, but always quoted: std quotes the program name of every command, and
+/// every argument of a batch file, even when no quotes are needed.
+pub fn quoted_len_always(arg: &str) -> usize {
+    quoted_len_with(arg, true)
+}
+
+fn quoted_len_with(arg: &str, always_quoted: bool) -> usize {
+    let needs_quotes = always_quoted || arg.is_empty() || arg.contains([' ', '\t']);
     let mut len = 1;
     let mut backslashes = 0;
     for ch in arg.chars() {
@@ -189,11 +204,15 @@ pub fn quoted_len(arg: &str) -> usize {
     len
 }
 
-pub fn command_line_limit(program: &str) -> usize {
-    let is_batch_file = Path::new(program)
+/// True for `.bat` and `.cmd` programs, which run through cmd.exe.
+fn is_batch_file(program: &str) -> bool {
+    Path::new(program)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
-    let limit = if is_batch_file {
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+pub fn command_line_limit(program: &str) -> usize {
+    let limit = if is_batch_file(program) {
         BATCH_FILE_LIMIT
     } else {
         EXE_LIMIT
@@ -204,12 +223,25 @@ pub fn command_line_limit(program: &str) -> usize {
 /// Splits `paths` into groups whose command lines fit in `limit`. A single path
 /// too long for any command line still gets its own group; the command then fails.
 pub fn batches<'p>(template: &Template, paths: &'p [String], limit: usize) -> Vec<&'p [String]> {
-    let base = quoted_len(&template.program)
+    // A batch file's arguments are all quoted by std and sit inside cmd.exe's wrapper.
+    let batch_file = is_batch_file(&template.program);
+    let arg_len: fn(&str) -> usize = if batch_file {
+        quoted_len_always
+    } else {
+        quoted_len
+    };
+    let prefix = if batch_file {
+        BATCH_FILE_PREFIX.encode_utf16().count()
+    } else {
+        0
+    };
+    let base = quoted_len_always(&template.program)
+        + prefix
         + template
             .args
             .iter()
             .filter(|arg| !matches!(arg.as_slice(), [Piece::Hole(_)]))
-            .map(|arg| quoted_len(&text_of(arg)))
+            .map(|arg| arg_len(&text_of(arg)))
             .sum::<usize>();
     let mut groups = Vec::new();
     let mut start = 0;
@@ -219,7 +251,7 @@ pub fn batches<'p>(template: &Template, paths: &'p [String], limit: usize) -> Ve
             .args
             .iter()
             .filter_map(|arg| match arg.as_slice() {
-                [Piece::Hole(hole)] => Some(quoted_len(&fill(*hole, path))),
+                [Piece::Hole(hole)] => Some(arg_len(&fill(*hole, path))),
                 _ => None,
             })
             .sum();
@@ -236,11 +268,19 @@ pub fn batches<'p>(template: &Template, paths: &'p [String], limit: usize) -> Ve
     groups
 }
 
-fn run_command(program: &str, args: &[String]) -> bool {
+/// The message for a command that could not start. `file` names the file a `-x` run was for.
+fn spawn_error_message(program: &str, file: Option<&str>, error: &io::Error) -> String {
+    match file {
+        Some(path) => format!("ondisk: {program} ({path}): {error}"),
+        None => format!("ondisk: {program}: {error}"),
+    }
+}
+
+fn run_command(program: &str, args: &[String], file: Option<&str>) -> bool {
     match Command::new(program).args(args).status() {
         Ok(status) => status.success(),
         Err(error) => {
-            eprintln!("ondisk: {program}: {error}");
+            eprintln!("{}", spawn_error_message(program, file, &error));
             false
         }
     }
@@ -263,7 +303,8 @@ impl EachSink {
                 std::thread::spawn(move || {
                     let mut all_ok = true;
                     for path in receiver {
-                        all_ok &= run_command(template.program(), &template.expand(&path));
+                        let args = template.expand(&path);
+                        all_ok &= run_command(template.program(), &args, Some(&path));
                     }
                     all_ok
                 })
@@ -319,7 +360,13 @@ impl BatchSink {
         let limit = command_line_limit(&self.template.program);
         batches(&self.template, &self.paths, limit)
             .into_iter()
-            .map(|group| run_command(&self.template.program, &self.template.batch_args(group)))
+            .map(|group| {
+                run_command(
+                    &self.template.program,
+                    &self.template.batch_args(group),
+                    None,
+                )
+            })
             .fold(true, |all_ok, ok| all_ok & ok)
     }
 }
@@ -398,8 +445,8 @@ mod tests {
     fn batches_respect_the_limit() {
         let template = Template::parse(&words(&["prog", "{}"]), true).unwrap();
         let paths: Vec<String> = (0..10).map(|i| format!("file{i}")).collect();
-        // "prog" costs 5; each "fileN" costs 6.
-        let groups = batches(&template, &paths, 5 + 6 * 3);
+        // "prog" is always quoted, so it costs 7; each "fileN" costs 6.
+        let groups = batches(&template, &paths, 7 + 6 * 3);
         assert_eq!(
             groups.iter().map(|group| group.len()).collect::<Vec<_>>(),
             [3, 3, 3, 1]
@@ -411,6 +458,55 @@ mod tests {
         assert_eq!(command_line_limit("x.CMD"), 8_191 - 512);
         assert_eq!(command_line_limit("run.bat"), 8_191 - 512);
         assert_eq!(command_line_limit("magick"), 32_767 - 512);
+    }
+
+    #[test]
+    fn quoted_len_always_quotes_every_argument() {
+        assert_eq!(quoted_len_always("abc"), 6);
+        assert_eq!(quoted_len_always("a b"), 6);
+        assert_eq!(quoted_len_always(r"x\"), 1 + 2 + 2 + 1);
+    }
+
+    #[test]
+    fn batches_cost_batch_files_with_quotes() {
+        let template = Template::parse(&words(&["run.cmd", "{}"]), true).unwrap();
+        let paths: Vec<String> = (0..20).map(|i| format!("file{i}")).collect();
+        // Each "fileN" is 5 characters: 5 + 2 quotes + 1 separator = 8.
+        let base = quoted_len_always("run.cmd") + BATCH_FILE_PREFIX.encode_utf16().count();
+        let groups = batches(&template, &paths, base + 8 * 3);
+        let sizes: Vec<usize> = groups.iter().map(|group| group.len()).collect();
+        assert_eq!(&sizes[..2], [3, 3]);
+        assert_eq!(sizes.iter().sum::<usize>(), 20);
+    }
+
+    #[test]
+    fn batches_cost_filled_placeholders() {
+        let template = Template::parse(&words(&["prog", "{/}"]), true).unwrap();
+        // Costs are the filled names "aa" (3), "bbbb" (5), "cc" (3) on top of "prog" (7).
+        let paths: Vec<String> = [r"dir\aa", r"dir\bbbb", r"dir\cc"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let whole = batches(&template, &paths, 7 + 3 + 5 + 3);
+        assert_eq!(whole.len(), 1);
+        let split = batches(&template, &paths, 7 + 3 + 5 + 3 - 1);
+        assert_eq!(
+            split.iter().map(|group| group.len()).collect::<Vec<_>>(),
+            [2, 1]
+        );
+    }
+
+    #[test]
+    fn spawn_error_names_the_file_for_each() {
+        let error = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(
+            spawn_error_message("magick", Some(r"pics\cat.png"), &error),
+            format!(r"ondisk: magick (pics\cat.png): {error}")
+        );
+        assert_eq!(
+            spawn_error_message("magick", None, &error),
+            format!("ondisk: magick: {error}")
+        );
     }
 
     #[test]

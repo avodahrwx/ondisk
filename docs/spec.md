@@ -139,9 +139,9 @@ symlink or `subst` drive doesn't start with the root's path. Dotfile managers th
 folders with junctions make this common.
 
 - A. Check folders under a sync root, plus folders whose path has a reparse point.
-  The cache also stores each folder's own attributes, taken from its parent's listing. A folder
-  reached through a reparse point is checked like a sync-root folder. Cost: one cached lookup per new
-  folder; listings only where needed.
+  Each new folder costs one `GetFileAttributesW` (ancestors included, each cached once), which
+  finds links and not-local bits. A folder reached through a reparse point is checked like a
+  sync-root folder. Listings happen only where needed.
 - B. Check every folder. Always correct and simplest. Costs about 1.7 µs per file (+50% of an
   fd run on large trees).
 - C. Prefix test only. Fastest, but misses junctions. Only behind a flag.
@@ -156,8 +156,9 @@ below records what A saves over B.
 listing buffer, with no per-file open. A parent folder that itself has one of the three bits is
 never listed; everything under it is reported not on disk without touching it.
 
-The cache is bounded (LRU by folder, default 4,096 entries). fd prints each folder's files close
-together, so the hit rate is high even with a small cache.
+Two caches are used, each cleared when full: 256 folder listings (results waiting for the emitter),
+and 65,536 entries of folder info (attributes, cloud state, resolved links). fd prints each folder's
+files close together, so the hit rate is high even with small caches.
 
 ### Network drives
 
@@ -191,6 +192,14 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
   it (names and metadata, no file data) before `ondisk` sees anything. OneDrive keeps its whole tree local,
   so this is rare. The full fix is in the walker (below).
 - Other programs (antivirus, Windows Search, thumbnailers) can still hydrate files; out of scope.
+- Items in folders that aren't checked (outside every sync root and not reached through a link)
+  aren't looked at one by one, so a symbolic link or junction there that leads into a sync root is
+  passed. `--all-paths` closes this.
+- A loopback admin share (`\\localhost\C$\...`) counts as a network path, even when it reaches a
+  sync root on this machine. Use `--remote skip`, or the local path.
+- Link targets are matched against sync roots as written in the link. A target written with 8.3
+  short names (`C:\Users\LONGNA~1\...`) doesn't match a sync root's long name; its cloud bits are
+  still read, but its folder isn't listed unless `--all-paths` is given.
 
 ## Later
 
@@ -203,10 +212,12 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
 ## Changes made while implementing
 
 - Decision A resolves links instead of listing every linked folder. A folder with the reparse-point
-  bit is opened with attribute-only access once, its real path read with `GetFinalPathNameByHandleW`,
-  and it is checked only if that path is inside a sync root. A `subst` drive is resolved the same way
-  through `QueryDosDeviceW`. Junctions that lead elsewhere (scoop's `current` folders, dotfile links)
-  cost one open each and are never listed.
+  bit has its link target read from its reparse data (`FSCTL_GET_REPARSE_POINT` on the link itself,
+  opened with `FILE_FLAG_OPEN_REPARSE_POINT`, attribute-only access and `FILE_FLAG_OPEN_NO_RECALL`),
+  one hop at a time, and it is checked only if the target is inside a sync root. The link is never
+  followed by Windows, so a link to a network share never contacts the server. A `subst` drive is
+  resolved the same way through `QueryDosDeviceW`. Junctions that lead elsewhere (scoop's `current`
+  folders, dotfile links) cost one open each and are never listed.
 - `--sync-root <path>` (repeatable) adds sync roots the registry doesn't know about.
 - `-v` can't be combined with `-x`/`-X`: it would run commands on files that aren't on disk.
 - Missing paths are dropped only in checked folders; elsewhere nothing is looked up, so they pass.
@@ -217,8 +228,7 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
   disk, and every link that isn't already known to be cloud is followed, including links inside a
   sync root. A folder whose attributes can't be read is never listed when it needs a check.
 - Folder listing stops with an error (instead of a silently short listing) when `FindNextFileW`
-  fails for any reason other than "no more files". Links are opened with `FILE_FLAG_OPEN_NO_RECALL`
-  as well as attribute-only access.
+  fails for any reason other than "no more files".
 - A crash in a folder check ends the run with an error instead of hanging, and a closed output
   (`ondisk | head`) returns at once without waiting for more input.
 - Options that take no value reject `--name=value`; `-j` takes 1 to 512. On an error after the
@@ -229,6 +239,19 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
   populates it; ondisk then treats its whole tree as not on disk. Real providers populate their
   roots (OneDrive and iCloud roots measured at 0x431 on the development machine), and the opt-in
   placeholder test marks its root populated for the same reason.
+- A junction or symbolic link given as an item, in a folder that is checked, is judged by where it
+  leads: the target's own bits and its folders' bits. Links are told apart by their reparse tag
+  (symbolic link or mount point), never by the reparse-point bit, which cloud placeholders carry too.
+  A link is resolved only when an input line names it, and the result is cached. A link whose target
+  can't be read counts as missing, and so does a chain of more than 32 links.
+- A folder on a network share, reached directly, through a link or through a `subst` drive, follows
+  `--remote`, and nothing below it is read. Nothing under a cloud folder is read either.
+- A drive root given as an item (`S:\`) is judged by its folder info, so a `subst` drive onto a cloud
+  folder counts as not on disk.
+- `\\.\`, `\\?\` and `\??\` prefixes are aliases of the plain path and are checked like it. A
+  device or volume path (`\\?\Volume{GUID}\...`) can't be matched against sync roots, so it counts
+  as missing: it's dropped, and `-v` doesn't print it.
+- Commands run by `-x`/`-X` get no stdin, so they can't read ondisk's own input.
 
 ## Decisions (2026-12-14)
 

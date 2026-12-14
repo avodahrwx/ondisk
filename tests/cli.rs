@@ -375,7 +375,7 @@ fn link_item_to_a_network_share_is_never_followed() {
         b"cloud\\u\n",
         dir.path(),
     );
-    assert!(skip.stdout.is_empty());
+    assert_eq!(lines(&skip), Vec::<String>::new());
     let stats = String::from_utf8_lossy(&skip.stderr);
     assert!(stats.contains("1 remote skipped"), "{stats}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));

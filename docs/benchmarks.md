@@ -22,6 +22,10 @@ null output, while the ondisk rows write through a pipe into a second process, s
 figures include the pipe and the second process. The same tree with fd piped to a pass-through
 consumer (`findstr /v /c:zzzzqq`, 10 runs) took about 441 ms, against about 404 ms for fd alone.
 
+The machine has registered sync roots (OneDrive, iCloud), so the "nothing under a sync root" row
+includes one attribute read per folder. On a machine with no sync roots ondisk takes a faster path
+that checks nothing.
+
 One ondisk run on this tree reported: 151,544 paths in, 0 folders listed, 24,800 attribute reads
 (one per folder, for link detection), 0 links followed.
 

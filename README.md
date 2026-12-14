@@ -13,8 +13,11 @@ Windows only for now (OneDrive, iCloud, Dropbox and other Cloud Files providers)
 ## Install
 
 ```powershell
-cargo install --git https://github.com/avodahrwx/ondisk
+$env:RUSTFLAGS='-C target-feature=+crt-static'; cargo install --git https://github.com/avodahrwx/ondisk
 ```
+
+`cargo install --git` ignores the repository's `.cargo/config.toml`, so `RUSTFLAGS` links the C
+runtime statically. Without it, the binary needs the Visual C++ runtime installed.
 
 ## Use
 
@@ -28,6 +31,13 @@ ondisk -v -- fd . ~\OneDrive            # what is cloud-only?
 (OneDrive, iCloud, Dropbox and other Cloud Files providers); add others with
 `--sync-root <path>`. Design and limits: [docs/spec.md](docs/spec.md).
 Benchmarks: [docs/benchmarks.md](docs/benchmarks.md).
+
+### Known limits
+
+Only folders under a sync root, or reached through a link, are checked item by item. A symbolic
+link or junction elsewhere that leads into a sync root is passed; `--all-paths` checks it too.
+Loopback admin shares (`\\localhost\C$\...`) count as network paths, so use `--remote skip` or the
+local path. More in [docs/spec.md](docs/spec.md).
 
 ### Running commands
 

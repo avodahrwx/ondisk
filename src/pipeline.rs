@@ -937,6 +937,11 @@ mod tests {
         assert_eq!(raw_parent(br"C:\a\"), None);
         assert_eq!(raw_parent(b"C:\\a\\.\r"), None);
         assert_eq!(raw_parent(br"C:\a\..."), None);
+        assert_eq!(raw_parent(b"C:\\a\\.\n"), None);
+        assert_eq!(
+            raw_parent(b"C:\\a\\\nx"),
+            Some((&br"C:\a"[..], &b"\nx"[..]))
+        );
     }
 
     #[test]
@@ -960,15 +965,34 @@ mod tests {
             .add(r"C:\cloud\a.txt", FILE)
             .add(r"C:\cloud\b.txt", FILE | OFFLINE)
             .add(r"C:\cloud\c.txt", FILE);
-        let (out, _) = run_with(
+        let (out, counts) = run_with(
             &source,
             &[r"C:\cloud"],
-            b"C:\\cloud\\a.txt\nC:/cloud/B.TXT\nC:\\cloud\\c.txt\r\n",
+            b"C:\\cloud\\a.txt\nC:\\cloud\\B.TXT\nC:\\cloud\\c.txt\r\n",
             b'\n',
             false,
         );
         assert_eq!(out, [r"C:\cloud\a.txt", r"C:\cloud\c.txt"]);
+        // B.TXT must be found as b.txt (offline), not dropped as missing.
+        assert_eq!(counts.not_on_disk, 1);
         let cloud_listings = source.listed().iter().filter(|p| *p == r"c:\cloud").count();
         assert_eq!(cloud_listings, 1);
+    }
+
+    #[test]
+    fn a_reused_name_ending_in_a_newline_is_still_judged() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\cloud\a.txt", FILE)
+            .add(r"C:\cloud\b.txt", FILE | OFFLINE);
+        let (out, counts) = run_with(
+            &source,
+            &[r"C:\cloud"],
+            b"C:\\cloud\\a.txt\0C:\\cloud\\B.TXT\n\0",
+            b'\0',
+            false,
+        );
+        assert_eq!(out, [r"C:\cloud\a.txt"]);
+        assert_eq!(counts.not_on_disk, 1);
     }
 }

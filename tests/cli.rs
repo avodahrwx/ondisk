@@ -283,6 +283,46 @@ fn junction_to_an_offline_folder_is_never_listed() {
     assert_nothing_listed(&out);
 }
 
+/// `mklink [flag] link target`; false when Windows refuses (file symbolic links need
+/// Developer Mode or admin rights).
+fn mklink(flag: Option<&str>, link: &Path, target: &Path) -> bool {
+    Command::new("cmd")
+        .args(["/c", "mklink"])
+        .args(flag)
+        .arg(link)
+        .arg(target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn link_items_in_a_sync_root_are_judged_by_their_targets() {
+    let (dir, cloud) = tree();
+    let offline_dir = dir.path().join("offline-dir");
+    std::fs::create_dir(&offline_dir).unwrap();
+    set_offline(&offline_dir);
+    let offline_file = dir.path().join("plain").join("offline.txt");
+    std::fs::write(&offline_file, "x").unwrap();
+    set_offline(&offline_file);
+    assert!(mklink(Some("/J"), &cloud.join("j"), &offline_dir));
+    let mut input = String::from("cloud\\j\ncloud\\local.txt\n");
+    let mut dropped = vec![r"cloud\j".to_string()];
+    if mklink(None, &cloud.join("fl.txt"), &offline_file) {
+        input.push_str("cloud\\fl.txt\n");
+        dropped.push(r"cloud\fl.txt".to_string());
+    } else {
+        println!("note: can't create a file symbolic link here; skipping that case");
+    }
+    let root = cloud.to_str().unwrap();
+    let out = ondisk(&["--sync-root", root], input.as_bytes(), dir.path());
+    assert_eq!(lines(&out), [r"cloud\local.txt"]);
+    let out = ondisk(&["-v", "--sync-root", root], input.as_bytes(), dir.path());
+    assert_eq!(lines(&out), dropped);
+}
+
 #[test]
 fn failing_commands_give_exit_code_1() {
     let (dir, cloud) = tree();

@@ -64,10 +64,14 @@ pub struct Counts {
 /// One folder's verdict, filled once by a worker and read by the emitter.
 struct Slot(OnceLock<FolderVerdict>);
 
+/// A drive root's own verdict (the item is the root itself), filled once by a worker.
+struct RootSlot(OnceLock<ItemVerdict>);
+
 enum Pending {
     Ready(ItemVerdict),
     /// The folder's slot and the item's lowercase name.
     Folder(Arc<Slot>, String),
+    Root(Arc<RootSlot>),
 }
 
 struct Item {
@@ -75,7 +79,10 @@ struct Item {
     pending: Pending,
 }
 
-type Job = (String, Arc<Slot>);
+enum Job {
+    Folder(String, Arc<Slot>),
+    Root(String, Arc<RootSlot>),
+}
 
 /// Slots kept for reuse by later items of the same folder. Evicting one is safe:
 /// items already queued hold their own reference. Kept small: a slot can hold a whole
@@ -136,19 +143,31 @@ fn run_worker(
     panicked: &AtomicBool,
 ) {
     loop {
-        let (folder, slot) = select! {
+        let job = select! {
             recv(jobs) -> job => match job {
                 Ok(job) => job,
                 Err(_) => return,
             },
             recv(stop) -> _ => return,
         };
-        let verdict = catch_unwind(AssertUnwindSafe(|| classifier.folder_verdict(&folder)))
-            .unwrap_or_else(|_| {
-                panicked.store(true, Ordering::SeqCst);
-                FolderVerdict::Unreadable
-            });
-        let _ = slot.0.set(verdict);
+        match job {
+            Job::Folder(folder, slot) => {
+                let verdict = catch_unwind(AssertUnwindSafe(|| classifier.folder_verdict(&folder)))
+                    .unwrap_or_else(|_| {
+                        panicked.store(true, Ordering::SeqCst);
+                        FolderVerdict::Unreadable
+                    });
+                let _ = slot.0.set(verdict);
+            }
+            Job::Root(root, slot) => {
+                let verdict = catch_unwind(AssertUnwindSafe(|| classifier.root_verdict(&root)))
+                    .unwrap_or_else(|_| {
+                        panicked.store(true, Ordering::SeqCst);
+                        ItemVerdict::Missing
+                    });
+                let _ = slot.0.set(verdict);
+            }
+        }
     }
 }
 
@@ -208,8 +227,14 @@ fn pending_for(
     let Some(full) = normalize(&text, cwd) else {
         return Pending::Ready(ItemVerdict::Missing);
     };
+    // The send results below are ignored: a send fails only if every worker has exited.
+    // Workers stop only at the end of the input or once the emitter is done, and a panicking
+    // check doesn't end one, so no item waits on a slot in that case.
     let Some((folder, name)) = split_parent(&full) else {
-        return Pending::Ready(ItemVerdict::OnDisk);
+        // A drive root has no parent to list. Roots are rare, so they aren't cached.
+        let slot = Arc::new(RootSlot(OnceLock::new()));
+        let _ = jobs.send(Job::Root(full.clone(), Arc::clone(&slot)));
+        return Pending::Root(slot);
     };
     let key = folder.to_lowercase();
     let slot = if let Some(slot) = slots.get(&key) {
@@ -220,13 +245,19 @@ fn pending_for(
         }
         let slot = Arc::new(Slot(OnceLock::new()));
         slots.insert(key, Arc::clone(&slot));
-        // The send fails only if every worker has exited. Workers stop only at the end of the
-        // input or once the emitter is done, and a panicking check doesn't end one, so no item
-        // waits on this slot in that case. Ignoring the result is safe.
-        let _ = jobs.send((folder.to_string(), Arc::clone(&slot)));
+        let _ = jobs.send(Job::Folder(folder.to_string(), Arc::clone(&slot)));
         slot
     };
     Pending::Folder(slot, name.to_lowercase())
+}
+
+/// The slot's value; flushes the output first if it isn't ready, so nothing waits unseen.
+fn wait_for<'s, T>(slot: &'s OnceLock<T>, sink: &mut dyn Sink) -> io::Result<&'s T> {
+    if let Some(value) = slot.get() {
+        return Ok(value);
+    }
+    sink.flush()?;
+    Ok(slot.wait())
 }
 
 fn emit(items: &Receiver<Item>, invert: bool, sink: &mut dyn Sink) -> io::Result<Counts> {
@@ -246,15 +277,8 @@ fn emit(items: &Receiver<Item>, invert: bool, sink: &mut dyn Sink) -> io::Result
         };
         let verdict = match &item.pending {
             Pending::Ready(verdict) => *verdict,
-            Pending::Folder(slot, name) => {
-                let folder = if let Some(folder) = slot.0.get() {
-                    folder
-                } else {
-                    sink.flush()?;
-                    slot.0.wait()
-                };
-                folder.item(name)
-            }
+            Pending::Folder(slot, name) => wait_for(&slot.0, sink)?.item(name),
+            Pending::Root(slot) => *wait_for(&slot.0, sink)?,
         };
         counts.input += 1;
         match verdict {
@@ -280,11 +304,9 @@ fn emit(items: &Receiver<Item>, invert: bool, sink: &mut dyn Sink) -> io::Result
 mod tests {
     use super::*;
     use crate::classify::{Config, RemoteMode};
-    use crate::source::OFFLINE;
-    use crate::source::fake::FakeSource;
+    use crate::source::fake::{DIR, FILE, FakeSource};
+    use crate::source::{DriveKind, OFFLINE};
     use std::fmt::Write as _;
-
-    const FILE: u32 = 0x20;
 
     #[derive(Default)]
     struct VecSink(Vec<String>);
@@ -412,6 +434,21 @@ mod tests {
     }
 
     #[test]
+    fn drive_root_items_are_classified_in_order() {
+        let mut source = FakeSource::default();
+        source
+            .drive(r"S:\", DriveKind::Subst(r"C:\cloud\gone".into()))
+            .add(r"C:\cloud\gone", DIR | OFFLINE)
+            .add(r"C:\cloud\a.txt", FILE);
+        let input = b"S:\\\nC:\\cloud\\a.txt\nC:\\\n";
+        let (out, counts) = run_with(&source, &[r"C:\cloud"], input, b'\n', false);
+        assert_eq!(out, [r"C:\cloud\a.txt", r"C:\"]);
+        assert_eq!(counts.not_on_disk, 1);
+        let (out, _) = run_with(&source, &[r"C:\cloud"], input, b'\n', true);
+        assert_eq!(out, [r"S:\"]);
+    }
+
+    #[test]
     fn nul_separated_input() {
         let mut source = FakeSource::default();
         source
@@ -474,7 +511,7 @@ mod tests {
         fn attributes(&self, _path: &str) -> Option<u32> {
             panic!("boom")
         }
-        fn list(&self, _folder: &str) -> io::Result<Vec<(String, u32)>> {
+        fn list(&self, _folder: &str) -> io::Result<Vec<crate::source::Entry>> {
             Ok(Vec::new())
         }
         fn drive_kind(&self, _root: &str) -> crate::source::DriveKind {

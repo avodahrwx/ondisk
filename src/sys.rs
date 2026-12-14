@@ -12,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 
-use crate::source::{AttributeSource, DriveKind};
+use crate::source::{AttributeSource, DriveKind, Entry, REPARSE_POINT};
 
 /// `GetDriveTypeW` result for a network drive (defined in another windows-sys feature).
 const DRIVE_REMOTE: u32 = 4;
@@ -49,7 +49,7 @@ impl AttributeSource for Win32Source {
         (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
     }
 
-    fn list(&self, folder: &str) -> io::Result<Vec<(String, u32)>> {
+    fn list(&self, folder: &str) -> io::Result<Vec<Entry>> {
         let pattern = if folder.ends_with('\\') {
             format!("{folder}*")
         } else {
@@ -76,7 +76,18 @@ impl AttributeSource for Win32Source {
         loop {
             let name = from_wide(&data.cFileName);
             if name != "." && name != ".." {
-                entries.push((name, data.dwFileAttributes));
+                let attrs = data.dwFileAttributes;
+                // `dwReserved0` holds the reparse tag when the entry is a reparse point.
+                let reparse_tag = if attrs & REPARSE_POINT == 0 {
+                    0
+                } else {
+                    data.dwReserved0
+                };
+                entries.push(Entry {
+                    name,
+                    attrs,
+                    reparse_tag,
+                });
             }
             // SAFETY: `handle` came from FindFirstFileExW and is still open.
             if unsafe { FindNextFileW(handle, &raw mut data) } == 0 {
@@ -104,6 +115,8 @@ impl AttributeSource for Win32Source {
         let mut target = vec![0u16; 1024];
         // SAFETY: `device` is NUL-terminated; `target` holds 1024 u16s, the length passed.
         let written = unsafe { QueryDosDeviceW(device.as_ptr(), target.as_mut_ptr(), 1024) };
+        // A failed lookup falls back to `Local`: the drive is treated as a plain local
+        // volume, not a `subst` drive, so its paths are matched against sync roots as written.
         if written == 0 {
             return DriveKind::Local;
         }
@@ -187,7 +200,7 @@ pub fn registered_sync_roots() -> Vec<String> {
 mod tests {
     use super::*;
     use crate::path::normalize;
-    use crate::source::OFFLINE;
+    use crate::source::{IO_REPARSE_TAG_MOUNT_POINT, OFFLINE};
     use std::process::{Command, Stdio};
 
     fn set_offline(path: &std::path::Path) {
@@ -212,10 +225,11 @@ mod tests {
         let mut entries = Win32Source.list(folder).unwrap();
         entries.sort();
         assert_eq!(entries.len(), 2, "{entries:?}");
-        assert_eq!(entries[0].0, "a.txt");
-        assert_eq!(entries[0].1 & OFFLINE, 0);
-        assert_eq!(entries[1].0, "b.txt");
-        assert_ne!(entries[1].1 & OFFLINE, 0);
+        assert_eq!(entries[0].name, "a.txt");
+        assert_eq!(entries[0].attrs & OFFLINE, 0);
+        assert_eq!(entries[0].reparse_tag, 0);
+        assert_eq!(entries[1].name, "b.txt");
+        assert_ne!(entries[1].attrs & OFFLINE, 0);
 
         assert_ne!(
             Win32Source.attributes(&format!(r"{folder}\b.txt")).unwrap() & OFFLINE,
@@ -225,20 +239,38 @@ mod tests {
         assert!(Win32Source.list(&format!(r"{folder}\nope")).is_err());
     }
 
+    fn junction(link: &std::path::Path, target: &std::path::Path) {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    #[test]
+    fn listing_carries_the_reparse_tag_of_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("target")).unwrap();
+        junction(&dir.path().join("link"), &dir.path().join("target"));
+
+        let entries = Win32Source.list(dir.path().to_str().unwrap()).unwrap();
+        let link = entries.iter().find(|entry| entry.name == "link").unwrap();
+        assert_eq!(link.reparse_tag, IO_REPARSE_TAG_MOUNT_POINT);
+        assert!(link.is_link());
+        let target = entries.iter().find(|entry| entry.name == "target").unwrap();
+        assert_eq!(target.reparse_tag, 0);
+    }
+
     #[test]
     fn resolves_a_junction() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         let link = dir.path().join("link");
         std::fs::create_dir(&target).unwrap();
-        let made = Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&target)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(made.success());
+        junction(&link, &target);
 
         let resolved = Win32Source.final_path(link.to_str().unwrap()).unwrap();
         let expected = std::fs::canonicalize(&target).unwrap();

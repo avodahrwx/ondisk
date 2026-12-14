@@ -11,6 +11,30 @@ pub const OFFLINE: u32 = 0x0000_1000;
 /// Any of these bits means "not on disk".
 pub const NOT_LOCAL: u32 = RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE;
 pub const REPARSE_POINT: u32 = 0x0000_0400;
+/// Reparse tag of a symbolic link (file or folder).
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// Reparse tag of a junction or mount point.
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+/// One entry of a folder listing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    pub name: String,
+    pub attrs: u32,
+    /// The reparse tag when `attrs` has `REPARSE_POINT`, else 0.
+    pub reparse_tag: u32,
+}
+
+impl Entry {
+    /// A junction or symbolic link, which leads somewhere else. Cloud placeholders carry
+    /// reparse tags too (`0x9000_xxxx`) but are not links, so this tests the tag.
+    pub fn is_link(&self) -> bool {
+        matches!(
+            self.reparse_tag,
+            IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+        )
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriveKind {
@@ -23,8 +47,8 @@ pub enum DriveKind {
 pub trait AttributeSource: Send + Sync {
     /// Attributes of one item, read without opening its data. `None` if it is missing or unreadable.
     fn attributes(&self, path: &str) -> Option<u32>;
-    /// Every entry of `folder` with its attributes, from one listing.
-    fn list(&self, folder: &str) -> io::Result<Vec<(String, u32)>>;
+    /// Every entry of `folder` with its attributes and reparse tag, from one listing.
+    fn list(&self, folder: &str) -> io::Result<Vec<Entry>>;
     /// The kind of the drive whose root is `root` (e.g. `C:\`). Never called for UNC paths.
     fn drive_kind(&self, root: &str) -> DriveKind;
     /// Where a link (junction, symlink) really leads. `None` if it can't be resolved.
@@ -37,15 +61,20 @@ pub mod fake {
     use std::io;
     use std::sync::Mutex;
 
-    use super::{AttributeSource, DriveKind, REPARSE_POINT};
+    use super::{
+        AttributeSource, DriveKind, Entry, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+        REPARSE_POINT,
+    };
     use crate::path::split_parent;
 
     pub const DIR: u32 = 0x10;
+    pub const FILE: u32 = 0x20;
 
     /// An in-memory file system keyed by lowercase normalized paths.
     #[derive(Default)]
     pub struct FakeSource {
         entries: HashMap<String, u32>,
+        tags: HashMap<String, u32>,
         links: HashMap<String, String>,
         drives: HashMap<String, DriveKind>,
         listed: Mutex<Vec<String>>,
@@ -64,9 +93,23 @@ pub mod fake {
             self
         }
 
+        /// Adds `path` with `attrs` and the reparse tag `tag`.
+        pub fn add_tagged(&mut self, path: &str, attrs: u32, tag: u32) -> &mut Self {
+            self.add(path, attrs);
+            self.tags.insert(path.to_lowercase(), tag);
+            self
+        }
+
         /// Adds a junction at `path` that leads to `target`.
         pub fn link(&mut self, path: &str, target: &str) -> &mut Self {
-            self.add(path, DIR | REPARSE_POINT);
+            self.add_tagged(path, DIR | REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+            self.links.insert(path.to_lowercase(), target.to_string());
+            self
+        }
+
+        /// Adds a file symbolic link at `path` that leads to `target`.
+        pub fn file_link(&mut self, path: &str, target: &str) -> &mut Self {
+            self.add_tagged(path, FILE | REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
             self.links.insert(path.to_lowercase(), target.to_string());
             self
         }
@@ -87,7 +130,7 @@ pub mod fake {
             self.entries.get(&path.to_lowercase()).copied()
         }
 
-        fn list(&self, folder: &str) -> io::Result<Vec<(String, u32)>> {
+        fn list(&self, folder: &str) -> io::Result<Vec<Entry>> {
             let key = folder.to_lowercase();
             self.listed.lock().unwrap().push(key.clone());
             if !self.entries.contains_key(&key) {
@@ -98,7 +141,11 @@ pub mod fake {
                 .iter()
                 .filter_map(|(path, attrs)| {
                     let (parent, name) = split_parent(path)?;
-                    (parent == key).then(|| (name.to_string(), *attrs))
+                    (parent == key).then(|| Entry {
+                        name: name.to_string(),
+                        attrs: *attrs,
+                        reparse_tag: self.tags.get(path).copied().unwrap_or(0),
+                    })
                 })
                 .collect())
         }

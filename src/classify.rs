@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::path::{drive_root, is_unc, is_within, normalize, split_parent};
-use crate::source::{AttributeSource, DriveKind, NOT_LOCAL, REPARSE_POINT};
+use crate::source::{AttributeSource, DriveKind, Entry, NOT_LOCAL, REPARSE_POINT};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RemoteMode {
@@ -29,8 +29,9 @@ pub enum FolderVerdict {
     RemoteSkipped,
     /// The folder itself, or an ancestor, is not on disk. It was not listed.
     AllCloud,
-    /// Lowercase entry name to attributes.
-    Listed(HashMap<String, u32>),
+    /// Lowercase entry name to that entry's verdict. A link entry (junction, symbolic
+    /// link) was judged by its target when the folder was listed.
+    Listed(HashMap<String, ItemVerdict>),
     Unreadable,
 }
 
@@ -50,11 +51,10 @@ impl FolderVerdict {
             Self::RemoteSkipped => ItemVerdict::RemoteSkipped,
             Self::AllCloud => ItemVerdict::NotOnDisk,
             Self::Unreadable => ItemVerdict::Missing,
-            Self::Listed(entries) => match entries.get(name_key) {
-                None => ItemVerdict::Missing,
-                Some(attrs) if attrs & NOT_LOCAL != 0 => ItemVerdict::NotOnDisk,
-                Some(_) => ItemVerdict::OnDisk,
-            },
+            Self::Listed(entries) => entries
+                .get(name_key)
+                .copied()
+                .unwrap_or(ItemVerdict::Missing),
         }
     }
 }
@@ -102,13 +102,36 @@ impl<'a> Classifier<'a> {
             && self.config.remote == RemoteMode::Keep
     }
 
+    /// The verdict for a drive root given as an item (`C:\`, `S:\`, `\\srv\share\`). It has no
+    /// parent to list, so it is judged by its own folder info: a `subst` drive onto a cloud
+    /// folder is not on disk.
+    pub fn root_verdict(&self, root: &str) -> ItemVerdict {
+        if let Some(verdict) = self.remote_verdict(root) {
+            return verdict;
+        }
+        if !self.config.all_paths && self.config.sync_roots.is_empty() {
+            return ItemVerdict::OnDisk;
+        }
+        let info = self.info(root);
+        if info.cloud {
+            return ItemVerdict::NotOnDisk;
+        }
+        let check = self.config.all_paths
+            || self.in_sync_root(&root.to_lowercase())
+            || self.in_sync_root(&info.real_key);
+        if check && !info.exists {
+            ItemVerdict::Missing
+        } else {
+            ItemVerdict::OnDisk
+        }
+    }
+
     /// The verdict for every entry of `folder`, a normalized absolute path.
     pub fn folder_verdict(&self, folder: &str) -> FolderVerdict {
-        if self.drive_kind(folder) == DriveKind::Remote {
-            return match self.config.remote {
-                RemoteMode::Keep => FolderVerdict::Pass,
-                RemoteMode::Skip => FolderVerdict::RemoteSkipped,
-            };
+        match self.remote_verdict(folder) {
+            Some(ItemVerdict::RemoteSkipped) => return FolderVerdict::RemoteSkipped,
+            Some(_) => return FolderVerdict::Pass,
+            None => {}
         }
         if !self.config.all_paths && self.config.sync_roots.is_empty() {
             return FolderVerdict::Pass;
@@ -128,13 +151,64 @@ impl<'a> Classifier<'a> {
         }
         self.listings.fetch_add(1, Ordering::Relaxed);
         match self.source.list(folder) {
+            // Keys are lowercase. In a case-sensitive folder (WSL) two names can collide;
+            // ondisk then judges both by whichever entry came last in the listing.
             Ok(entries) => FolderVerdict::Listed(
                 entries
-                    .into_iter()
-                    .map(|(name, attrs)| (name.to_lowercase(), attrs))
+                    .iter()
+                    .map(|entry| (entry.name.to_lowercase(), self.entry_verdict(folder, entry)))
                     .collect(),
             ),
             Err(_) => FolderVerdict::Unreadable,
+        }
+    }
+
+    /// `Some` for a path on a network drive: what `--remote` says to do with it.
+    fn remote_verdict(&self, path: &str) -> Option<ItemVerdict> {
+        (self.drive_kind(path) == DriveKind::Remote).then_some(match self.config.remote {
+            RemoteMode::Keep => ItemVerdict::OnDisk,
+            RemoteMode::Skip => ItemVerdict::RemoteSkipped,
+        })
+    }
+
+    fn entry_verdict(&self, folder: &str, entry: &Entry) -> ItemVerdict {
+        if entry.attrs & NOT_LOCAL != 0 {
+            ItemVerdict::NotOnDisk
+        } else if entry.is_link() {
+            self.link_verdict(&join(folder, &entry.name))
+        } else {
+            ItemVerdict::OnDisk
+        }
+    }
+
+    /// Judges a link item by where it leads. Resolving it opens the link with attribute-only
+    /// access and `OPEN_NO_RECALL`; the target is read with `GetFileAttributesW` and its
+    /// ancestors through the folder-info cache. Nothing is listed.
+    fn link_verdict(&self, link: &str) -> ItemVerdict {
+        self.links.fetch_add(1, Ordering::Relaxed);
+        let target = self
+            .source
+            .final_path(link)
+            .and_then(|target| normalize(&target, link));
+        let Some(target) = target else {
+            return ItemVerdict::Missing;
+        };
+        if let Some(verdict) = self.remote_verdict(&target) {
+            return verdict;
+        }
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        let Some(attrs) = self.source.attributes(&target) else {
+            return ItemVerdict::Missing;
+        };
+        // The final path has no links left in it, so the parent's info covers every ancestor.
+        let ancestors_cloud = match split_parent(&target) {
+            Some((parent, _)) => self.info(parent).cloud,
+            None => self.info(&target).cloud,
+        };
+        if attrs & NOT_LOCAL != 0 || ancestors_cloud {
+            ItemVerdict::NotOnDisk
+        } else {
+            ItemVerdict::OnDisk
         }
     }
 
@@ -210,7 +284,7 @@ impl<'a> Classifier<'a> {
         let attrs = self.source.attributes(folder);
         let own_cloud = attrs.is_some_and(|attrs| attrs & NOT_LOCAL != 0);
         let cloud = parent.cloud || own_cloud;
-        let lexical = join_key(&parent.real_key, &name.to_lowercase());
+        let lexical = join(&parent.real_key, &name.to_lowercase());
         let local = FolderInfo {
             real_key: lexical.clone(),
             cloud,
@@ -241,7 +315,7 @@ impl<'a> Classifier<'a> {
     }
 }
 
-fn join_key(parent: &str, name: &str) -> String {
+fn join(parent: &str, name: &str) -> String {
     if parent.ends_with('\\') {
         format!("{parent}{name}")
     } else {
@@ -252,11 +326,10 @@ fn join_key(parent: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::fake::{DIR, FakeSource};
+    use crate::source::fake::{DIR, FILE, FakeSource};
     use crate::source::{DriveKind, OFFLINE, RECALL_ON_DATA_ACCESS};
 
     const ROOT: &str = r"C:\Users\me\OneDrive";
-    const FILE: u32 = 0x20;
 
     fn config(roots: &[&str]) -> Config {
         Config {
@@ -484,6 +557,140 @@ mod tests {
         assert_eq!(
             verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\j\a.txt"),
             ItemVerdict::NotOnDisk
+        );
+        assert_eq!(source.listed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn link_items_are_judged_by_their_targets() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\other\gone", DIR | OFFLINE)
+            .add(r"C:\other\here", DIR)
+            .add(r"C:\other\gone.txt", FILE | OFFLINE)
+            .add(r"C:\other\here.txt", FILE)
+            .link(r"C:\Users\me\OneDrive\j_off", r"C:\other\gone")
+            .link(r"C:\Users\me\OneDrive\j_on", r"C:\other\here")
+            .file_link(r"C:\Users\me\OneDrive\f_off.txt", r"C:\other\gone.txt")
+            .file_link(r"C:\Users\me\OneDrive\f_on.txt", r"C:\other\here.txt");
+        let check = |name: &str| verdict(&source, config(&[ROOT]), &format!(r"{ROOT}\{name}"));
+        assert_eq!(check("j_off"), ItemVerdict::NotOnDisk);
+        assert_eq!(check("f_off.txt"), ItemVerdict::NotOnDisk);
+        assert_eq!(check("j_on"), ItemVerdict::OnDisk);
+        assert_eq!(check("f_on.txt"), ItemVerdict::OnDisk);
+        // Only the sync root itself is ever listed, never a link's target.
+        assert!(
+            source
+                .listed()
+                .iter()
+                .all(|folder| folder == &ROOT.to_lowercase())
+        );
+    }
+
+    #[test]
+    fn link_item_to_a_file_under_a_cloud_folder_is_not_on_disk() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\other\Photos", DIR | RECALL_ON_DATA_ACCESS)
+            .add(r"C:\other\Photos\a.jpg", FILE)
+            .file_link(r"C:\Users\me\OneDrive\a.jpg", r"C:\other\Photos\a.jpg");
+        assert_eq!(
+            verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\a.jpg"),
+            ItemVerdict::NotOnDisk
+        );
+    }
+
+    #[test]
+    fn link_items_under_all_paths_and_dangling_links() {
+        let mut source = FakeSource::default();
+        source
+            .add(r"C:\other\gone.txt", FILE | OFFLINE)
+            .file_link(r"C:\work\f.txt", r"C:\other\gone.txt")
+            .file_link(r"C:\work\dangling.txt", r"C:\nowhere.txt");
+        let all = || Config {
+            all_paths: true,
+            ..config(&[])
+        };
+        assert_eq!(
+            verdict(&source, all(), r"C:\work\f.txt"),
+            ItemVerdict::NotOnDisk
+        );
+        assert_eq!(
+            verdict(&source, all(), r"C:\work\dangling.txt"),
+            ItemVerdict::Missing
+        );
+    }
+
+    #[test]
+    fn link_item_to_a_remote_target_follows_the_remote_mode() {
+        let mut source = FakeSource::default();
+        source
+            .drive(r"N:\", DriveKind::Remote)
+            .add(r"N:\a.txt", FILE)
+            .file_link(r"C:\Users\me\OneDrive\n.txt", r"N:\a.txt");
+        let skip = Config {
+            remote: RemoteMode::Skip,
+            ..config(&[ROOT])
+        };
+        assert_eq!(
+            verdict(&source, config(&[ROOT]), r"C:\Users\me\OneDrive\n.txt"),
+            ItemVerdict::OnDisk
+        );
+        assert_eq!(
+            verdict(&source, skip, r"C:\Users\me\OneDrive\n.txt"),
+            ItemVerdict::RemoteSkipped
+        );
+    }
+
+    #[test]
+    fn cloud_placeholder_reparse_tag_is_not_a_link() {
+        let mut source = FakeSource::default();
+        source.add_tagged(
+            r"C:\Users\me\OneDrive\hydrated.txt",
+            FILE | REPARSE_POINT,
+            0x9000_001A,
+        );
+        assert_eq!(
+            verdict(
+                &source,
+                config(&[ROOT]),
+                r"C:\Users\me\OneDrive\hydrated.txt"
+            ),
+            ItemVerdict::OnDisk
+        );
+    }
+
+    #[test]
+    fn drive_roots_are_judged_by_their_folder_info() {
+        let mut source = FakeSource::default();
+        source
+            .drive(
+                r"S:\",
+                DriveKind::Subst(r"C:\Users\me\OneDrive\Photos".into()),
+            )
+            .drive(
+                r"T:\",
+                DriveKind::Subst(r"C:\Users\me\OneDrive\Docs".into()),
+            )
+            .drive(r"N:\", DriveKind::Remote)
+            .add(r"C:\Users\me\OneDrive\Photos", DIR | RECALL_ON_DATA_ACCESS)
+            .add(r"C:\Users\me\OneDrive\Docs", DIR);
+        let classifier = Classifier::new(&source, config(&[ROOT]));
+        assert_eq!(classifier.root_verdict(r"S:\"), ItemVerdict::NotOnDisk);
+        assert_eq!(classifier.root_verdict(r"T:\"), ItemVerdict::OnDisk);
+        assert_eq!(classifier.root_verdict(r"C:\"), ItemVerdict::OnDisk);
+        assert_eq!(classifier.root_verdict(r"N:\"), ItemVerdict::OnDisk);
+        let skip = Classifier::new(
+            &source,
+            Config {
+                remote: RemoteMode::Skip,
+                ..config(&[ROOT])
+            },
+        );
+        assert_eq!(skip.root_verdict(r"N:\"), ItemVerdict::RemoteSkipped);
+        assert_eq!(
+            skip.root_verdict(r"\\srv\share\"),
+            ItemVerdict::RemoteSkipped
         );
         assert_eq!(source.listed(), Vec::<String>::new());
     }

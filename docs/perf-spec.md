@@ -57,7 +57,8 @@ Each change is measured on its own (same tree, same script) and kept only if it 
 3. The emitter stops waiting on hand-offs. When the item at the front of the line belongs to a
    folder no worker has started on, the emitter checks that folder itself instead of waiting.
    Workers skip a folder someone has already claimed. (Deciding on the reader thread, the first
-   idea, doesn't work: the reader is detached so it can't hold the classifier.)
+   idea, doesn't work: the reader is detached so it can't hold the classifier.) Measured, it gave
+   no gain, so it was taken out again (see docs/benchmarks.md).
 4. Flush less. The emitter flushes when its buffer fills or after 2 ms with nothing to emit,
    instead of every time the queue is momentarily empty. fzf still sees results within 2 ms.
 5. Less work per line: reuse the previous line's folder when consecutive lines share the same

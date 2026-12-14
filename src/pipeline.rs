@@ -64,11 +64,9 @@ pub struct Counts {
     pub remote_skipped: u64,
 }
 
-/// One folder and its verdict. Whoever claims it first does the check: a worker, or the
-/// emitter when the item reaches the front of the line before any worker took the job.
+/// One folder and its verdict, filled by a worker.
 struct Slot {
     folder: String,
-    claimed: AtomicBool,
     verdict: OnceLock<FolderVerdict>,
 }
 
@@ -76,16 +74,14 @@ impl Slot {
     fn new(folder: String) -> Self {
         Self {
             folder,
-            claimed: AtomicBool::new(false),
             verdict: OnceLock::new(),
         }
     }
 }
 
-/// A drive root's own verdict (the item is the root itself), claimed the same way.
+/// A drive root's own verdict (the item is the root itself), filled the same way.
 struct RootSlot {
     root: String,
-    claimed: AtomicBool,
     verdict: OnceLock<ItemVerdict>,
 }
 
@@ -93,15 +89,9 @@ impl RootSlot {
     fn new(root: String) -> Self {
         Self {
             root,
-            claimed: AtomicBool::new(false),
             verdict: OnceLock::new(),
         }
     }
-}
-
-/// True for the first caller only.
-fn claim(flag: &AtomicBool) -> bool {
-    !flag.swap(true, Ordering::AcqRel)
 }
 
 enum Pending {
@@ -186,7 +176,8 @@ pub fn run<R: BufRead + Send + 'static>(
     Ok(counts)
 }
 
-/// Checks every job it takes that nobody has claimed yet.
+/// Checks every job it takes. A panicking check leaves the slot filled (see `check_folder`), so
+/// the emitter never waits on a slot nobody will fill.
 fn run_worker(
     classifier: &Classifier<'_>,
     jobs: &Receiver<Job>,
@@ -202,16 +193,8 @@ fn run_worker(
             recv(stop) -> _ => return,
         };
         match job {
-            Job::Folder(slot) => {
-                if claim(&slot.claimed) {
-                    check_folder(classifier, &slot, panicked);
-                }
-            }
-            Job::Root(slot) => {
-                if claim(&slot.claimed) {
-                    check_root(classifier, &slot, panicked);
-                }
-            }
+            Job::Folder(slot) => check_folder(classifier, &slot, panicked),
+            Job::Root(slot) => check_root(classifier, &slot, panicked),
         }
     }
 }
@@ -298,8 +281,9 @@ fn pending_for(
     let Some(full) = normalize(&text, cwd) else {
         return Pending::Ready(ItemVerdict::Missing);
     };
-    // The send results below are ignored: a send fails only once every worker has exited,
-    // and the emitter checks any slot nobody claimed.
+    // The send results below are ignored: a send fails only if every worker has exited.
+    // Workers stop only at the end of the input or once the emitter is done, and a panicking
+    // check doesn't end one, so no item waits on a slot in that case.
     let Some((folder, name)) = split_parent(&full) else {
         // A drive root has no parent to list. Roots are rare, so they aren't cached.
         let slot = Arc::new(RootSlot::new(full.clone()));
@@ -350,25 +334,16 @@ fn name_key(name: &[u8]) -> String {
         .to_lowercase()
 }
 
-/// The slot's value. If nobody has started the check, the caller does it now (`check`);
-/// if a worker is on it, flush the output first, so nothing waits unseen.
-fn ready<'s, T>(
-    claimed: &AtomicBool,
-    value: &'s OnceLock<T>,
-    check: impl FnOnce(),
-    sink: &mut dyn Sink,
-) -> io::Result<&'s T> {
-    if value.get().is_none() {
-        if claim(claimed) {
-            check();
-        } else {
-            sink.flush()?;
-        }
+/// True if the item's verdict isn't computed yet, so waiting for it would block.
+fn must_wait(pending: &Pending) -> bool {
+    match pending {
+        Pending::Ready(_) => false,
+        Pending::Folder(slot, _) => slot.verdict.get().is_none(),
+        Pending::Root(slot) => slot.verdict.get().is_none(),
     }
-    Ok(value.wait())
 }
 
-/// Writes accepted items in input order, checking any folder no worker has started. A link
+/// Writes accepted items in input order. A link
 /// entry is resolved here, the first time an item names it (see `Classifier::item_verdict`);
 /// a panic there counts like one in a worker.
 fn emit(
@@ -407,15 +382,16 @@ fn emit(
             },
             Err(TryRecvError::Disconnected) => break,
         };
+        if must_wait(&item.pending) {
+            // Show what we have before blocking on a worker.
+            sink.flush()?;
+            pending = false;
+            last_flush = Instant::now();
+        }
         let verdict = match &item.pending {
             Pending::Ready(verdict) => *verdict,
             Pending::Folder(slot, name) => {
-                let folder = ready(
-                    &slot.claimed,
-                    &slot.verdict,
-                    || check_folder(classifier, slot, panicked),
-                    sink,
-                )?;
+                let folder = slot.verdict.wait();
                 catch_unwind(AssertUnwindSafe(|| {
                     classifier.item_verdict(&slot.folder, folder, name)
                 }))
@@ -424,12 +400,7 @@ fn emit(
                     ItemVerdict::Missing
                 })
             }
-            Pending::Root(slot) => *ready(
-                &slot.claimed,
-                &slot.verdict,
-                || check_root(classifier, slot, panicked),
-                sink,
-            )?,
+            Pending::Root(slot) => *slot.verdict.wait(),
         };
         counts.input += 1;
         match verdict {
@@ -839,49 +810,6 @@ mod tests {
             )
         });
         assert!(result.unwrap_err().to_string().contains("panicked"));
-    }
-
-    #[test]
-    fn emitter_checks_a_folder_no_worker_has_taken() {
-        let counts = within_five_seconds(|| {
-            let mut source = FakeSource::default();
-            source
-                .add(r"C:\cloud\a.txt", FILE)
-                .add(r"C:\cloud\b.txt", FILE | OFFLINE);
-            let classifier = Classifier::new(&source, config(r"C:\cloud"));
-            // No worker exists: the emitter must do the check itself.
-            let slot = Arc::new(Slot::new(r"C:\cloud".to_string()));
-            let (tx, rx) = bounded(4);
-            for name in ["a.txt", "b.txt"] {
-                tx.send(Item {
-                    raw: format!(r"C:\cloud\{name}").into_bytes(),
-                    pending: Pending::Folder(Arc::clone(&slot), name.to_string()),
-                })
-                .unwrap();
-            }
-            drop(tx);
-            let mut sink = VecSink::default();
-            let counts = emit(&rx, false, &classifier, &AtomicBool::new(false), &mut sink).unwrap();
-            assert_eq!(sink.0, [r"C:\cloud\a.txt"]);
-            counts
-        });
-        assert_eq!((counts.on_disk, counts.not_on_disk), (1, 1));
-    }
-
-    #[test]
-    fn worker_skips_a_claimed_folder() {
-        let source = FakeSource::default();
-        let classifier = Classifier::new(&source, config(r"C:\cloud"));
-        let slot = Arc::new(Slot::new(r"C:\cloud\x".to_string()));
-        assert!(claim(&slot.claimed));
-        let (job_tx, job_rx) = unbounded();
-        let (_stop_tx, stop_rx) = bounded::<()>(0);
-        job_tx.send(Job::Folder(Arc::clone(&slot))).unwrap();
-        drop(job_tx);
-        run_worker(&classifier, &job_rx, &stop_rx, &AtomicBool::new(false));
-        assert!(slot.verdict.get().is_none());
-        assert_eq!(source.listed(), Vec::<String>::new());
-        assert_eq!(source.queried(), Vec::<String>::new());
     }
 
     #[test]

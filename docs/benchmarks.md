@@ -55,3 +55,7 @@ in these times. findstr is the floor: it reads and writes every line and does no
 | 3. The emitter claims unstarted folder checks | 29 | 160 | 286 | 290 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |
 | 4. Flush after 2 ms of quiet | 29 | 159 | 268 | 357 | 0 folders listed, 3622 parents listed, 0 attribute reads, 0 links followed |
 | 5. Reuse the previous line's folder; move records | 32 | 119 | 273 | 264 | 0 folders listed, 3623 parents listed, 0 attribute reads, 0 links followed |
+
+Step 3 gave no gain. On the finished branch, 30 runs each, the emitter claiming checks measured
+108.9 ± 15.2 ms against 105.8 ± 6.5 ms without it (nothing under a sync root), and
+281.9 ± 64.3 ms against 273.3 ± 33.4 ms (everything under a sync root). It was taken out again.

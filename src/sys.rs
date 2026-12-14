@@ -3,13 +3,13 @@
 use std::io;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDriveTypeW,
-    GetFileAttributesW, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
-    QueryDosDeviceW, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetDriveTypeW, GetFileAttributesW, GetFinalPathNameByHandleW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 
 use crate::source::{AttributeSource, DriveKind};
@@ -80,11 +80,17 @@ impl AttributeSource for Win32Source {
             }
             // SAFETY: `handle` came from FindFirstFileExW and is still open.
             if unsafe { FindNextFileW(handle, &raw mut data) } == 0 {
-                break;
+                // Read the error before any other call can overwrite it.
+                let error = io::Error::last_os_error();
+                // SAFETY: closes the handle opened above, exactly once (the loop ends here).
+                unsafe { FindClose(handle) };
+                if error.raw_os_error() == i32::try_from(ERROR_NO_MORE_FILES).ok() {
+                    break;
+                }
+                // Any other error means the listing is incomplete; never return it as complete.
+                return Err(error);
             }
         }
-        // SAFETY: closes the handle opened above, exactly once.
-        unsafe { FindClose(handle) };
         Ok(entries)
     }
 
@@ -102,15 +108,21 @@ impl AttributeSource for Win32Source {
             return DriveKind::Local;
         }
         // A subst drive maps to `\??\C:\folder`; a real volume to `\Device\HarddiskVolumeN`.
-        match from_wide(&target).strip_prefix(r"\??\") {
-            Some(folder) => DriveKind::Subst(folder.to_string()),
+        let mapped = from_wide(&target);
+        match mapped.strip_prefix(r"\??\") {
+            // A drive substituted onto a network path maps to `\??\UNC\server\share\dir`.
+            Some(rest) => match rest.strip_prefix(r"UNC\") {
+                Some(unc) => DriveKind::Subst(format!(r"\\{unc}")),
+                None => DriveKind::Subst(rest.to_string()),
+            },
             None => DriveKind::Local,
         }
     }
 
     fn final_path(&self, path: &str) -> Option<String> {
         let path = extended(path);
-        // Attribute-only access with backup semantics opens a folder without reading data.
+        // Attribute-only access with backup semantics opens a folder without reading data;
+        // OPEN_NO_RECALL also tells cloud filter drivers not to recall anything on open.
         // SAFETY: `path` is NUL-terminated; null security attributes and template are allowed.
         let handle = unsafe {
             CreateFileW(
@@ -119,7 +131,7 @@ impl AttributeSource for Win32Source {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
                 ptr::null_mut(),
             )
         };
@@ -145,6 +157,9 @@ impl AttributeSource for Win32Source {
 /// Folders registered with the Cloud Files API by any provider (OneDrive, iCloud,
 /// Dropbox and others), for every user on the machine. Including other users' roots
 /// costs nothing: their paths never match this user's files.
+///
+/// Registry errors (missing key, access denied) yield no roots by design: ondisk still
+/// works on the roots given with `--sync-root`.
 pub fn registered_sync_roots() -> Vec<String> {
     use winreg::RegKey;
     use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -158,10 +173,10 @@ pub fn registered_sync_roots() -> Vec<String> {
             continue;
         };
         for (name, _) in users.enum_values().flatten() {
-            if let Ok(path) = users.get_value::<String, _>(&name) {
-                if !path.is_empty() {
-                    roots.push(path);
-                }
+            if let Ok(path) = users.get_value::<String, _>(&name)
+                && !path.is_empty()
+            {
+                roots.push(path);
             }
         }
     }

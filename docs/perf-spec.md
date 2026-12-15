@@ -1,6 +1,6 @@
 # ondisk performance: spec
 
-Status: implemented (2026-12-14); results in docs/benchmarks.md.
+Status: implemented (2026-12-14); targets missed and kept as goals; results in docs/benchmarks.md.
 
 ## Problem
 
@@ -88,7 +88,7 @@ Every change keeps the full suite, clippy and fmt green. New tests:
 - A fake-source test proving folder attributes come from the parent listing (no `attributes` call
   for a non-root folder) and that a cloud parent is still never listed.
 - A pipeline test proving the emitter checks a folder no worker has taken, and that a worker
-  skips a folder that is already claimed.
+  skips a folder that is already claimed (removed with change 3).
 - The flush throttle: output that is waiting gets flushed soon after the input pauses
   (a watchdog test with a generous limit, since CI timing varies).
 - Reusing the previous line's folder: a line whose name is `..` never shares a folder with its

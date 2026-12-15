@@ -204,6 +204,9 @@ Drive type is looked up once per volume (`GetDriveTypeW`). `--remote skip` drops
 - Link targets are matched against sync roots as written in the link. A target written with 8.3
   short names (`C:\Users\LONGNA~1\...`) doesn't match a sync root's long name; its cloud bits are
   still read, but its folder isn't listed unless `--all-paths` is given.
+- When sync roots are registered, ondisk lists each ancestor folder of the input once to learn
+  its child folders' attributes, outside sync roots too. A path under a folder with very many
+  entries pays for one large listing instead of one attribute read; the result is cached.
 
 ## Later
 

@@ -343,9 +343,8 @@ fn must_wait(pending: &Pending) -> bool {
     }
 }
 
-/// Writes accepted items in input order. A link
-/// entry is resolved here, the first time an item names it (see `Classifier::item_verdict`);
-/// a panic there counts like one in a worker.
+/// Writes accepted items in input order. A link entry is resolved here, the first time an item
+/// names it (see `Classifier::item_verdict`); a panic there counts like one in a worker.
 fn emit(
     items: &Receiver<Item>,
     invert: bool,

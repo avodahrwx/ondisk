@@ -29,7 +29,8 @@ Options:
   -v, --invert               print only the items that are not on disk
   -x, --exec <cmd>...        run cmd once per local file (ends at ';' or '--')
   -X, --exec-batch <cmd>...  run cmd with as many local files per call as fit
-  -j, --threads <n>          threads for folder checks and -x (default: logical CPUs; at most 8 for folder checks)
+  -j, --threads <n>          threads for folder checks and -x
+                             (default: logical CPUs; at most 8 for folder checks)
       --all-paths            check every folder, not only sync roots
       --remote <keep|skip>   paths on network drives (default: keep)
       --sync-root <path>     also treat path as a sync root (repeatable)

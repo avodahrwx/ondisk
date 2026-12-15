@@ -99,3 +99,5 @@ For context, on the saved list ondisk with nothing under a sync root is 71.0 ms 
 floor (112.6 ms against 41.6 ms). The targets are judged on the pipe benchmark above. The spread
 of each row (σ of 40 to 55 ms on the pipe rows) is comparable to the gap between the 10% target
 and the measured 18.3%, so the first miss is small relative to the noise; the second is outside it.
+
+Both targets stay as goals. The results above were accepted on 2026-12-14.

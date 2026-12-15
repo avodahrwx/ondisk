@@ -1,6 +1,6 @@
 # ondisk: design spec
 
-Status: v1 implemented; performance targets not met (see docs/benchmarks.md).
+Status: v1 implemented; after the performance work, both overhead targets are still missed (see docs/benchmarks.md).
 
 ## Problem
 

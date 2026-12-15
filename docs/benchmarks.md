@@ -59,3 +59,43 @@ in these times. findstr is the floor: it reads and writes every line and does no
 Step 3 gave no gain. On the finished branch, 30 runs each, the emitter claiming checks measured
 108.9 ± 15.2 ms against 105.8 ± 6.5 ms without it (nothing under a sync root), and
 281.9 ± 64.3 ms against 273.3 ± 33.4 ms (everything under a sync root). It was taken out again.
+
+### Final results
+
+Measured on the finished branch with 30 runs per row, a release build, and the scoop apps tree
+(about 151,600 paths).
+
+Saved list (`./bench/bench-list.ps1 -Path $HOME\.local\share\scoop\apps -Runs 30 -Label final`).
+The path list is read from a file and the output is discarded.
+
+| Command | Mean Wall Time [ms] | Change | Factor |
+|:---|---:|---:|:---|
+| `findstr pass-through` | 41.6 ± 19.6 |  |  |
+| `ondisk, nothing under a sync root` | 112.6 ± 15.6 | +170.8% | (2.7x slower) |
+| `ondisk --all-paths` | 287.4 ± 33.5 | +591.4% | (6.9x slower) |
+| `ondisk, everything under a sync root` | 287.9 ± 26.8 | +592.6% | (6.9x slower) |
+
+Pipe (`./bench/bench.ps1 -Path $HOME\.local\share\scoop\apps -Runs 30`, fd piped into ondisk),
+plus fd piped into findstr, the baseline the targets are defined against
+(`hyperfine --shell default --warmup 2 --runs 30`).
+
+| Command | Mean Wall Time [ms] | Change | Factor |
+|:---|---:|---:|:---|
+| `fd alone` | 282.3 ± 36.2 |  |  |
+| `fd \| findstr pass-through` | 296.5 ± 45.0 |  |  |
+| `ondisk, nothing under a sync root` | 350.7 ± 40.0 | +24.2% (against fd alone) |  |
+| `ondisk --all-paths (Decision B)` | 536.0 ± 60.6 | +89.9% (against fd alone) | (1.9x slower) |
+| `ondisk, everything under a sync root` | 529.1 ± 55.3 | +87.5% (against fd alone) | (1.9x slower) |
+
+Targets, with overhead taken as (ondisk row - `fd | findstr`) / `fd | findstr`, using the
+296.5 ms baseline:
+
+- Under 10% overhead with nothing under a sync root: missed. 350.7 ms is 54.2 ms over 296.5 ms,
+  +18.3%.
+- Under 60% overhead with everything under a sync root: missed. 529.1 ms is 232.6 ms over
+  296.5 ms, +78.4%.
+
+For context, on the saved list ondisk with nothing under a sync root is 71.0 ms over the findstr
+floor (112.6 ms against 41.6 ms). The targets are judged on the pipe benchmark above. The spread
+of each row (σ of 40 to 55 ms on the pipe rows) is comparable to the gap between the 10% target
+and the measured 18.3%, so the first miss is small relative to the noise; the second is outside it.

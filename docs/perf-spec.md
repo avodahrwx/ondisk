@@ -1,6 +1,6 @@
 # ondisk performance: spec
 
-Status: approved (2026-12-14).
+Status: implemented (2026-12-14); results in docs/benchmarks.md.
 
 ## Problem
 

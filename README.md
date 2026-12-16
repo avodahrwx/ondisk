@@ -13,11 +13,12 @@ Windows only for now (OneDrive, iCloud, Dropbox and other Cloud Files providers)
 ## Install
 
 ```powershell
-$env:RUSTFLAGS='-C target-feature=+crt-static'; cargo install --git https://github.com/avodahrwx/ondisk
+$env:RUSTFLAGS='-C target-feature=+crt-static'; cargo install ondisk
 ```
 
-`cargo install --git` ignores the repository's `.cargo/config.toml`, so `RUSTFLAGS` links the C
-runtime statically. Without it, the binary needs the Visual C++ runtime installed.
+`cargo install` ignores the repository's `.cargo/config.toml`, so `RUSTFLAGS` links the C runtime
+statically. Without it, the binary needs the Visual C++ runtime installed. To build the latest
+commit instead of the release, use `cargo install --git https://github.com/avodahrwx/ondisk`.
 
 ## Use
 

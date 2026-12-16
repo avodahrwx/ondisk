@@ -9,6 +9,10 @@ repository = "https://github.com/avodahrwx/ondisk"
 readme = "README.md"
 keywords = ["onedrive", "cloud-files", "placeholder", "fd", "filter"]
 categories = ["command-line-utilities", "filesystem"]
+include = ["/src", "/tests", "/docs/spec.md", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/Cargo.lock"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]
 
 [dependencies]
 crossbeam-channel = "0.5.17"
